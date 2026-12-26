@@ -1144,7 +1144,7 @@ with tab1:
                     st.rerun()
 
     # 右側資訊區：美編生鮮卡片清單（徹底解決表格太擠被截斷的問題）
-    :with col_detail:
+    with col_detail:
         if st.session_state.selected_store_id is None and not map_stores.empty:
             st.session_state.selected_store_id = map_stores.iloc[0]["門市ID"]
         matched_store = stores_df[stores_df["門市ID"] == st.session_state.selected_store_id]
