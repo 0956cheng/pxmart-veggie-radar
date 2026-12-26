@@ -2,11 +2,11 @@ import html
 import math
 import os
 from datetime import datetime, timedelta
-import streamlit as st
-import requests
-import pandas as pd
+
 import folium
-from folium.plugins import MarkerCluster
+import pandas as pd
+import requests
+import streamlit as st
 from streamlit_folium import st_folium
 
 # ==========================================
@@ -19,8 +19,9 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-STORES_CACHE_FILE = "pxmart_stores_cache.csv"
-REPORTS_CSV_FILE = "retail_reports.csv"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STORES_CACHE_FILE = os.path.join(BASE_DIR, "pxmart_stores_cache.csv")
+REPORTS_CSV_FILE = os.path.join(BASE_DIR, "retail_reports.csv")
 
 # ==========================================
 # 🎨 全站客製化 CSS 美編（生鮮森林綠 × 全聯藍 × 現代卡片風）
@@ -344,6 +345,10 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def nearest_distances_km(df, lat, lon):
+    return [haversine_km(lat, lon, r_lat, r_lon) for r_lat, r_lon in zip(df["lat"], df["lon"])]
+
+
 def infer_county_and_market(text, lat, lon):
     normalized = (text or "").replace("臺", "台")
     for county, market, _, _ in TW_COUNTIES:
@@ -374,6 +379,9 @@ def fetch_all_pxmart_stores(force_refresh=False):
     if not force_refresh and os.path.exists(STORES_CACHE_FILE):
         try:
             df = pd.read_csv(STORES_CACHE_FILE)
+            df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
+            df["lon"] = pd.to_numeric(df["lon"], errors="coerce")
+            df = df.dropna(subset=["lat", "lon"]).reset_index(drop=True)
             if len(df) >= 30:
                 return df, f"本地快取（{len(df)} 間門市）"
         except Exception:
@@ -391,10 +399,11 @@ def fetch_all_pxmart_stores(force_refresh=False):
         "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
     ]
+    headers = {"User-Agent": "TaiwanPXMartVeggieRadar/1.0 (edu-project)"}
     rows = []
     for ep in endpoints:
         try:
-            res = requests.post(ep, data={"data": overpass_query}, timeout=28)
+            res = requests.post(ep, data={"data": overpass_query}, headers=headers, timeout=28)
             res.raise_for_status()
             elements = res.json().get("elements", [])
             seen = set()
@@ -404,17 +413,14 @@ def fetch_all_pxmart_stores(force_refresh=False):
                 branch = tags.get("branch", "").strip()
                 if branch and branch not in name:
                     name = f"{name} {branch}"
-
                 lat = el.get("lat") or el.get("center", {}).get("lat")
                 lon = el.get("lon") or el.get("center", {}).get("lon")
                 if lat is None or lon is None:
                     continue
-
                 dedup_key = (round(float(lat), 4), round(float(lon), 4))
                 if dedup_key in seen:
                     continue
                 seen.add(dedup_key)
-
                 addr_parts = [
                     tags.get("addr:city", ""),
                     tags.get("addr:district", ""),
@@ -425,7 +431,6 @@ def fetch_all_pxmart_stores(force_refresh=False):
                 county, market = infer_county_and_market(f"{name} {address}", float(lat), float(lon))
                 if not address:
                     address = f"{county}（OpenStreetMap 定位點）"
-
                 rows.append({
                     "門市ID": f"PX-{el.get('id')}",
                     "門市名稱": name,
@@ -545,7 +550,6 @@ def build_store_veggie_items(store_row, wholesale_df, tap_df, reports_df):
         ("🌱 履歷小白菜 (250g/包)", "小白菜", 0.25, "雲林縣二崙鄉", "二崙青農產銷班", "產銷履歷 (TAP)", "115055829104"),
         ("🥦 嚴選花椰菜 (約 450g/顆)", "花椰菜", 0.45, "彰化縣溪湖鎮", "溪湖農產加工中心", "CAS 台灣優良農產品", "CAS-041209"),
     ]
-
     store_reports = reports_df[reports_df["門市名稱"] == store_name]
     items = []
     for veg_name, kw, weight_kg, def_origin, def_farm, def_cert, def_code in staples:
@@ -598,6 +602,7 @@ def load_retail_reports():
             return pd.read_csv(REPORTS_CSV_FILE)
         except Exception:
             pass
+
     default_df = pd.DataFrame([
         {"門市名稱": "全聯福利中心 淡水學府店", "蔬菜名稱": "甘藍 (高麗菜)", "對應批發關鍵字": "甘藍", "全聯售價(元/包或顆)": 69, "約略重量(公斤)": 1.2, "標示認證": "產銷履歷 (TAP)", "回報備註": "架上常態價", "更新時間": "2026-12-26 10:30"},
         {"門市名稱": "全聯福利中心 中壢內壢店", "蔬菜名稱": "有機青江菜", "對應批發關鍵字": "青江", "全聯售價(元/包或顆)": 39, "約略重量(公斤)": 0.25, "標示認證": "台灣有機農產品", "回報備註": "250g 小包裝", "更新時間": "2026-12-26 11:15"},
@@ -632,7 +637,7 @@ def fetch_area_forecast(lat, lon):
     url = "https://api.open-meteo.com/v1/forecast"
     params = {"latitude": lat, "longitude": lon, "daily": "precipitation_sum,wind_gusts_10m_max", "timezone": "Asia/Taipei", "forecast_days": 7}
     try:
-        res = requests.get(url, params=params, timeout=8)
+        res = requests.get(url, params=params, timeout=6)
         res.raise_for_status()
         d = res.json()["daily"]
         return pd.DataFrame({
@@ -642,7 +647,11 @@ def fetch_area_forecast(lat, lon):
         }), "Open-Meteo 即時預報 API"
     except Exception:
         dates = [(datetime.now() + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
-        return pd.DataFrame({"日期": dates, "日雨量(mm)": [2.0, 5.5, 12.0, 3.0, 0.0, 1.5, 4.0], "最大陣風(km/h)": [24.0, 28.5, 32.0, 26.0, 20.5, 22.0, 25.0]}), "備援預報資料"
+        return pd.DataFrame({
+            "日期": dates,
+            "日雨量(mm)": [2.0, 5.5, 12.0, 3.0, 0.0, 1.5, 4.0],
+            "最大陣風(km/h)": [24.0, 28.5, 32.0, 26.0, 20.5, 22.0, 25.0],
+        }), "備援預報資料"
 
 
 @st.cache_data(ttl=86400)
@@ -653,7 +662,7 @@ def fetch_historical_weather_events(lat, lon):
     archive_df = None
     src_label = "內建歷史氣象基準"
     try:
-        res = requests.get(url, params=params, timeout=12)
+        res = requests.get(url, params=params, timeout=8)
         res.raise_for_status()
         d = res.json()["daily"]
         archive_df = pd.DataFrame({
@@ -689,7 +698,6 @@ def predict_surge_by_similarity(target_rain, target_wind, events_df):
     w_sum = sum(weights) or 1.0
     wavg = lambda c: round(sum(w * v for w, v in zip(weights, top3[c])) / w_sum, 1)
     badge = lambda p: "🔴 高漲價風險" if p >= 25 else ("🟡 中度留意" if p >= 12 else "🟢 價格平穩")
-
     p_leafy, p_cab, p_fruit, p_root = wavg("leafy_surge"), wavg("cabbage_surge"), wavg("fruit_surge"), wavg("root_surge")
     preds = pd.DataFrame([
         {"作物類別": "短期葉菜類", "代表品項": "空心菜、青江菜、小白菜", "預估批發漲幅(%)": p_leafy, "風險燈號": badge(p_leafy), "遞延時間": "雨後 2～5 天"},
@@ -713,6 +721,10 @@ if "search_pin" not in st.session_state:
     st.session_state.search_pin = None
 if "selected_store_id" not in st.session_state:
     st.session_state.selected_store_id = None
+if "last_county" not in st.session_state:
+    st.session_state.last_county = None
+if "last_map_click" not in st.session_state:
+    st.session_state.last_map_click = None
 
 stores_df, stores_src = fetch_all_pxmart_stores()
 wholesale_df, wholesale_src = fetch_wholesale_prices()
@@ -736,14 +748,13 @@ with st.sidebar:
         if os.path.exists(STORES_CACHE_FILE):
             os.remove(STORES_CACHE_FILE)
         st.rerun()
-
     st.markdown("---")
     gemini_key = st.text_input("🔑 Gemini API Key（選填）", type="password", placeholder="貼上金鑰啟用 AI 即時分析")
     st.markdown(
         "<div class='sidebar-stat'>"
         "<b>💡 快速導覽</b><br>"
-        "1. 搜尋地址或縣市定位<br>"
-        "2. 點擊地圖上的<b>藍色全聯圖釘</b><br>"
+        "1. 先選縣市或搜尋地址定位<br>"
+        "2. 點擊地圖上的<b>藍色圓點</b><br>"
         "3. 右側立即顯示菜源、菜價與認證"
         "</div>",
         unsafe_allow_html=True
@@ -782,15 +793,34 @@ with tab1:
             placeholder="🔍 輸入地址、學校或地標（例：淡江大學、中壢火車站、台北信義區）...",
             label_visibility="collapsed"
         )
-        county_options = ["🇹🇼 全台灣（全部顯示）"] + sorted(stores_df["縣市"].unique().tolist())
-        selected_county = s2.selectbox("縣市篩選", county_options, label_visibility="collapsed")
+        county_options = ["🇹🇼 全台灣（全部顯示）"] + sorted(stores_df["縣市"].dropna().unique().tolist())
+
+        # 預設先顯示單一縣市，避免一進站就畫 800 多個點造成卡頓
+        if "桃園市" in county_options:
+            default_county = "桃園市"
+        elif "台北市" in county_options:
+            default_county = "台北市"
+        elif len(county_options) > 1:
+            default_county = county_options[1]
+        else:
+            default_county = county_options[0]
+
+        if st.session_state.get("pending_county"):
+            st.session_state.county_filter = st.session_state.pop("pending_county")
+        if "county_filter" not in st.session_state or st.session_state.county_filter not in county_options:
+            st.session_state.county_filter = default_county
+
+        selected_county = s2.selectbox("縣市篩選", county_options, key="county_filter", label_visibility="collapsed")
         do_search = s3.button("🔍 定位搜尋", width="stretch", type="primary")
         do_reset = s4.button("🇹🇼 回到全台", width="stretch")
 
     if do_reset:
+        st.session_state.pending_county = "🇹🇼 全台灣（全部顯示）"
         st.session_state.map_center = [23.75, 120.95]
         st.session_state.map_zoom = 8
         st.session_state.search_pin = None
+        st.session_state.last_map_click = None
+        st.session_state.last_county = "🇹🇼 全台灣（全部顯示）"
         st.rerun()
 
     if do_search and addr_query.strip():
@@ -815,91 +845,114 @@ with tab1:
         else:
             st.warning(f"找不到「{q}」的座標，建議加上縣市名稱再試一次。")
 
-    map_stores = stores_df.copy()
-    if selected_county != "🇹🇼 全台灣（全部顯示）":
-        map_stores = map_stores[map_stores["縣市"] == selected_county]
-        if not do_search and st.session_state.search_pin is None and not map_stores.empty:
+    # 依縣市篩選門市
+    if selected_county == "🇹🇼 全台灣（全部顯示）":
+        map_stores = stores_df
+    else:
+        map_stores = stores_df[stores_df["縣市"] == selected_county]
+
+    # 只在首次載入或切換縣市時重新置中，避免拖曳／點擊後地圖一直跳回去
+    if not do_search and st.session_state.last_county != selected_county:
+        st.session_state.last_county = selected_county
+        st.session_state.search_pin = None
+        st.session_state.last_map_click = None
+        if selected_county == "🇹🇼 全台灣（全部顯示）":
+            st.session_state.map_center = [23.75, 120.95]
+            st.session_state.map_zoom = 8
+        elif not map_stores.empty:
             st.session_state.map_center = [map_stores["lat"].mean(), map_stores["lon"].mean()]
             st.session_state.map_zoom = 11
+            st.session_state.selected_store_id = map_stores.iloc[0]["門市ID"]
+    elif do_search:
+        st.session_state.last_county = selected_county
 
+    # 若有搜尋地標，計算距離最近的 8 間門市並自動併入地圖（避免跨縣市看不到）
     nearby_list = None
     if st.session_state.search_pin:
         p_lat, p_lon = st.session_state.search_pin["lat"], st.session_state.search_pin["lon"]
-        stores_with_dist = stores_df.copy()
-        stores_with_dist["距離(公里)"] = stores_with_dist.apply(
-            lambda r: round(haversine_km(p_lat, p_lon, r["lat"], r["lon"]), 2), axis=1
-        )
+        dists = nearest_distances_km(stores_df, p_lat, p_lon)
+        stores_with_dist = stores_df.assign(**{"距離(公里)": [round(d, 2) for d in dists]})
         nearby_list = stores_with_dist.sort_values("距離(公里)").head(8)
+        map_stores = pd.concat(
+            [map_stores, nearby_list.drop(columns=["距離(公里)"])],
+            ignore_index=True
+        ).drop_duplicates(subset=["門市ID"])
+
+    # 確保目前選中的門市（例如搜尋直達跨縣市門市）也有畫在地圖上
+    if st.session_state.selected_store_id is not None and st.session_state.selected_store_id not in map_stores["門市ID"].values:
+        sel_rows = stores_df[stores_df["門市ID"] == st.session_state.selected_store_id]
+        if not sel_rows.empty:
+            map_stores = pd.concat([map_stores, sel_rows], ignore_index=True)
 
     col_map, col_detail = st.columns([1.28, 1.12], gap="large")
 
     with col_map:
-        st.caption(f"目前地圖顯示 **{len(map_stores)} 間**全聯門市（點擊數字圓圈放大，點擊藍色圖釘查看菜源與菜價）")
+        perf_hint = "（提示：切換單一縣市會更滑順）" if len(map_stores) > 300 else ""
+        st.caption(f"目前地圖顯示 **{len(map_stores)} 間**全聯門市{perf_hint}（點擊圓點即可在右側查看菜源與菜價）")
 
+        # 效能優化：開啟 Canvas 畫布繪製 + 輕量 CircleMarker + 純文字短 tooltip
         m = folium.Map(
             location=st.session_state.map_center,
             zoom_start=st.session_state.map_zoom,
-            tiles="OpenStreetMap"
+            tiles="OpenStreetMap",
+            prefer_canvas=True,
         )
 
         if st.session_state.search_pin:
             folium.Marker(
                 location=[st.session_state.search_pin["lat"], st.session_state.search_pin["lon"]],
                 tooltip=f"搜尋位置：{st.session_state.search_pin['label']}",
-                icon=folium.Icon(color="red", icon="search", prefix="fa")
+                icon=folium.Icon(color="red", icon="search", prefix="fa"),
             ).add_to(m)
 
-        cluster = MarkerCluster(name="全台全聯門市").add_to(m)
-        for _, row in map_stores.iterrows():
-            popup_html = (
-                f"<div style='font-family:Noto Sans TC,sans-serif; width:235px; line-height:1.5;'>"
-                f"<div style='font-weight:800; color:#005BAC; font-size:14px;'>🛒 {html.escape(str(row['門市名稱']))}</div>"
-                f"<div style='color:#64748B; font-size:12px; margin-bottom:6px;'>{html.escape(str(row['地址']))}</div>"
-                f"<div style='border-top:1px solid #E2E8F0; padding-top:6px; font-size:12px;'>"
-                f"📍 對應批發市場：<b>{html.escape(str(row['對應批發市場']))}</b><br>"
-                f"🛡️ 認證：產銷履歷 TAP / 有機 / CAS<br>"
-                f"<span style='color:#15803D; font-weight:700;'>👉 右側卡片已同步更新詳細菜價！</span>"
-                f"</div></div>"
-            )
-            folium.Marker(
-                location=[row["lat"], row["lon"]],
-                tooltip=f"{row['門市名稱']} ({row['門市ID']})",
-                popup=folium.Popup(popup_html, max_width=260),
-                icon=folium.Icon(color="blue", icon="shopping-cart", prefix="fa")
-            ).add_to(cluster)
+        active_id = st.session_state.selected_store_id
+        for sid, sname, slat, slon in zip(
+            map_stores["門市ID"], map_stores["門市名稱"], map_stores["lat"], map_stores["lon"]
+        ):
+            is_active = (sid == active_id)
+            folium.CircleMarker(
+                location=[slat, slon],
+                radius=9 if is_active else 6,
+                color="#15803D" if is_active else "#005BAC",
+                weight=2 if is_active else 1.5,
+                fill=True,
+                fill_color="#22C55E" if is_active else "#0073E6",
+                fill_opacity=0.95 if is_active else 0.85,
+                tooltip=str(sname),
+            ).add_to(m)
 
+        # 效能優化：只回傳點擊事件，拖曳／縮放不再觸發整頁 rerun
         map_output = st_folium(
             m,
             width="100%",
             height=580,
             key="tw_pxmart_map",
-            returned_objects=["last_object_clicked", "last_object_clicked_tooltip"]
+            returned_objects=["last_object_clicked"],
         )
 
-        clicked_tip = map_output.get("last_object_clicked_tooltip") if map_output else None
         clicked_pos = map_output.get("last_object_clicked") if map_output else None
-
-        if clicked_tip and "(PX-" in clicked_tip:
-            extracted_id = clicked_tip.split("(")[-1].replace(")", "").strip()
-            if extracted_id in stores_df["門市ID"].values:
-                st.session_state.selected_store_id = extracted_id
-        elif clicked_pos and clicked_pos.get("lat"):
-            c_lat, c_lng = clicked_pos["lat"], clicked_pos["lng"]
-            dists = stores_df.apply(lambda r: haversine_km(c_lat, c_lng, r["lat"], r["lon"]), axis=1)
-            if dists.min() < 0.3:
-                st.session_state.selected_store_id = stores_df.loc[dists.idxmin(), "門市ID"]
+        if clicked_pos and clicked_pos.get("lat") is not None and clicked_pos.get("lng") is not None:
+            c_lat, c_lng = float(clicked_pos["lat"]), float(clicked_pos["lng"])
+            click_key = (round(c_lat, 6), round(c_lng, 6))
+            if click_key != st.session_state.last_map_click:
+                dists = nearest_distances_km(stores_df, c_lat, c_lng)
+                min_i = min(range(len(dists)), key=dists.__getitem__)
+                if dists[min_i] < 0.3:
+                    st.session_state.last_map_click = click_key
+                    st.session_state.selected_store_id = stores_df.iloc[min_i]["門市ID"]
 
         if nearby_list is not None:
             with st.container(border=True):
                 st.markdown("##### 📍 距離搜尋位置最近的全聯門市")
+                near_labels = {
+                    r["門市ID"]: f"{r['門市名稱']} （約 {r['距離(公里)']} km）"
+                    for _, r in nearby_list.iterrows()
+                }
                 pick_near = st.selectbox(
                     "快速切換最近門市",
                     options=nearby_list["門市ID"].tolist(),
-                    format_func=lambda sid: (
-                        f"{nearby_list[nearby_list['門市ID']==sid].iloc[0]['門市名稱']} "
-                        f"（約 {nearby_list[nearby_list['門市ID']==sid].iloc[0]['距離(公里)']} km）"
-                    ),
-                    label_visibility="collapsed"
+                    format_func=lambda sid: near_labels[sid],
+                    label_visibility="collapsed",
                 )
                 if st.button("查看這間最近門市的菜源與菜價", type="primary"):
                     st.session_state.selected_store_id = pick_near
@@ -910,9 +963,8 @@ with tab1:
 
     # 右側資訊區：美編生鮮卡片清單（徹底解決表格太擠被截斷的問題）
     with col_detail:
-        if st.session_state.selected_store_id is None:
+        if st.session_state.selected_store_id is None and not map_stores.empty:
             st.session_state.selected_store_id = map_stores.iloc[0]["門市ID"]
-
         matched_store = stores_df[stores_df["門市ID"] == st.session_state.selected_store_id]
         store_row = matched_store.iloc[0] if not matched_store.empty else stores_df.iloc[0]
 
@@ -949,12 +1001,10 @@ with tab1:
                 r_veg = rc1.selectbox("選擇蔬菜", ["甘藍 (高麗菜)", "青江菜", "空心菜 (蕹菜)", "小白菜", "花椰菜"])
                 kw_map = {"甘藍 (高麗菜)": "甘藍", "青江菜": "青江", "空心菜 (蕹菜)": "蕹菜", "小白菜": "小白菜", "花椰菜": "花椰菜"}
                 r_price = rc2.number_input("全聯實際售價 (元)", min_value=1, value=35)
-
                 rc3, rc4 = st.columns(2)
                 r_weight = rc3.number_input("約略重量 (公斤)", min_value=0.05, value=0.25, step=0.05)
                 r_cert = rc4.selectbox("包裝政府認證", ["產銷履歷 (TAP)", "台灣有機農產品", "CAS 台灣優良農產品", "一般生鮮"])
                 r_note = st.text_input("備註", value="門市實拍回報（含惜食貼紙可註明）")
-
                 if st.form_submit_button("💾 送出並永久存檔 (CSV)", type="primary", width="stretch"):
                     new_row = pd.DataFrame([{
                         "門市名稱": store_row["門市名稱"],
@@ -983,9 +1033,7 @@ with tab2:
     if search_q:
         mask = tap_df.apply(lambda row: row.astype(str).str.contains(search_q, case=False).any(), axis=1)
         filtered_tap = tap_df[mask]
-
     st.caption(f"共檢索到 **{len(filtered_tap)} 筆** 政府驗證與農產溯源紀錄（顯示前 8 筆）")
-
     for _, row in filtered_tap.head(8).iterrows():
         st.markdown(f"""
         <div class="tap-card">
@@ -1024,8 +1072,8 @@ with tab3:
         k1.metric("全聯換算單價", f"NT$ {px_kg} / kg", delta=f"架上實價 NT$ {r['全聯售價(元/包或顆)']}")
         k2.metric("今日批發均價", f"NT$ {ws_avg} / kg", delta="農業部交易行情")
         k3.metric("零售／批發價差倍數", f"{ratio} x", delta=str(r["標示認證"]))
-
         st.markdown("")
+
         if st.button("✨ 產生 AI 買菜與食安分析報告", type="primary"):
             prompt = (
                 f"你是台灣生鮮買菜與食安顧問，用繁體中文 150 字內分點回答：\n"
@@ -1039,7 +1087,8 @@ with tab3:
                     res = requests.post(api_url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=15)
                     res.raise_for_status()
                     ai_text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    st.markdown(f"<div class='ai-box'><b>✨ Gemini AI 即時分析報告</b><br><br>{ai_text.replace(chr(10), '<br>')}</div>", unsafe_allow_html=True)
+                    safe_ai_text = html.escape(ai_text).replace(chr(10), "<br>")
+                    st.markdown(f"<div class='ai-box'><b>✨ Gemini AI 即時分析報告</b><br><br>{safe_ai_text}</div>", unsafe_allow_html=True)
                 except Exception as e:
                     st.error(f"Gemini API 呼叫失敗：{e}")
             else:
@@ -1060,23 +1109,21 @@ with tab4:
         tc1, tc2 = st.columns([1.4, 1])
         area_name = tc1.selectbox("📍 選擇要監測的台灣農產主產地：", list(PRODUCTION_AREAS.keys()))
         sim_mode = tc2.toggle("🧪 開啟颱風／豪雨情境模擬模式（簡報 Demo 專用）", value=False)
+    area_info = PRODUCTION_AREAS[area_name]
 
-        area_info = PRODUCTION_AREAS[area_name]
-        forecast_df, fc_src = fetch_area_forecast(area_info["lat"], area_info["lon"])
-        hist_events_df, hist_src = fetch_historical_weather_events(area_info["lat"], area_info["lon"])
+    forecast_df, fc_src = fetch_area_forecast(area_info["lat"], area_info["lon"])
+    hist_events_df, hist_src = fetch_historical_weather_events(area_info["lat"], area_info["lon"])
+    real_peak_3d = round(float(forecast_df["日雨量(mm)"].rolling(3, min_periods=1).sum().max()), 1)
+    real_max_wind = round(float(forecast_df["最大陣風(km/h)"].max()), 1)
 
-        real_peak_3d = round(float(forecast_df["日雨量(mm)"].rolling(3, min_periods=1).sum().max()), 1)
-        real_max_wind = round(float(forecast_df["最大陣風(km/h)"].max()), 1)
+    if sim_mode:
+        sc1, sc2 = st.columns(2)
+        target_rain = sc1.slider("模擬產地 3 日累積雨量 (mm)", 0.0, 300.0, 185.0, 5.0)
+        target_wind = sc2.slider("模擬產地最大陣風風速 (km/h)", 10.0, 120.0, 78.0, 2.0)
+    else:
+        target_rain, target_wind = real_peak_3d, real_max_wind
 
-        if sim_mode:
-            sc1, sc2 = st.columns(2)
-            target_rain = sc1.slider("模擬產地 3 日累積雨量 (mm)", 0.0, 300.0, 185.0, 5.0)
-            target_wind = sc2.slider("模擬產地最大陣風風速 (km/h)", 10.0, 120.0, 78.0, 2.0)
-        else:
-            target_rain, target_wind = real_peak_3d, real_max_wind
-
-        st.caption(f"氣象資料來源：{fc_src} ｜ {hist_src}")
-
+    st.caption(f"氣象資料來源：{fc_src} ｜ {hist_src}")
     top3_events, pred_df = predict_surge_by_similarity(target_rain, target_wind, hist_events_df)
     max_surge = pred_df["預估批發漲幅(%)"].max()
     status = "🔴 高度漲價風險" if max_surge >= 25 else ("🟡 中度留意" if max_surge >= 12 else "🟢 菜價平穩")
@@ -1086,8 +1133,8 @@ with tab4:
     m2.metric("評估最大陣風", f"{target_wind} km/h")
     m3.metric("整體菜價預警", status)
     m4.metric("最相似歷史事件", f"{top3_events.iloc[0]['風雨相似度(%)']}%", delta=top3_events.iloc[0]["事件名稱"])
-
     st.markdown("")
+
     c1, c2 = st.columns([1, 1.2], gap="large")
     with c1:
         with st.container(border=True):
