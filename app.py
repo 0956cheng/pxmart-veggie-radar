@@ -308,6 +308,65 @@ div[data-testid="stMetricValue"] {
     font-weight: 700;
     white-space: nowrap;
 }
+.tap-card {
+    flex-wrap: wrap;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.tap-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 18px rgba(21, 128, 61, 0.10);
+    border-color: #86EFAC;
+}
+.tap-card-main {
+    flex: 1 1 320px;
+    min-width: 0;
+}
+.tap-card-title {
+    font-size: 1.08rem;
+    font-weight: 800;
+    color: #0F172A;
+    margin-bottom: 6px;
+    line-height: 1.5;
+}
+.tap-card-row {
+    font-size: 0.91rem;
+    color: #334155;
+    margin-bottom: 4px;
+    line-height: 1.55;
+}
+.tap-card-foot {
+    font-size: 0.83rem;
+    color: #64748B;
+    line-height: 1.55;
+}
+.tap-code {
+    background: #F1F5F9;
+    color: #0F172A;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    border: 1px solid #E2E8F0;
+}
+.tap-status-info {
+    background: #EFF6FF;
+    color: #1D4ED8;
+    border: 1px solid #BFDBFE;
+}
+.tap-status-warn {
+    background: #FEF3C7;
+    color: #B45309;
+    border: 1px solid #FCD34D;
+}
+.tap-status-exp {
+    background: #FEE2E2;
+    color: #B91C1C;
+    border: 1px solid #FCA5A5;
+}
+.tap-status-demo {
+    background: #F1F5F9;
+    color: #475569;
+    border: 1px solid #CBD5E1;
+}
 
 /* AI 顧問回覆盒 (Tab 3) */
 .ai-box {
@@ -527,37 +586,127 @@ def fetch_wholesale_prices():
     return fallback, "系統備援資料"
 
 
+def extract_county_from_origin(origin_text):
+    text = str(origin_text or "").replace("臺", "台")
+    for county, _, _, _ in TW_COUNTIES:
+        if county[:2] in text:
+            return county
+    return "其他 / 未標示"
+
+
+def evaluate_cert_status(raw_expiry, is_sample=False):
+    if is_sample:
+        return "示範範例（非即時）", "demo"
+    if raw_expiry is None or str(raw_expiry).strip() == "":
+        return "API 收錄（未附效期）", "info"
+    s = str(raw_expiry).strip().split(" ")[0].split("T")[0]
+    s = s.replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-").replace(".", "-")
+    parts = [p for p in s.split("-") if p.isdigit()]
+    if len(parts) >= 3:
+        try:
+            y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+            if y < 1911:
+                y += 1911
+            exp_date = datetime(y, m, d).date()
+            today = datetime.now().date()
+            if exp_date < today:
+                return f"已逾期（{exp_date}）", "exp"
+            if (exp_date - today).days <= 30:
+                return f"即將到期（{exp_date}）", "warn"
+            return f"有效至 {exp_date}", "ok"
+        except ValueError:
+            pass
+    return f"效期：{str(raw_expiry).strip()}", "info"
+
+
 @st.cache_data(ttl=3600)
 def fetch_tap_certifications():
     url = "https://data.moa.gov.tw/Service/OpenData/Resume/ResumeData_Plus.aspx"
     records = []
+    api_err = None
+    first_keys_hint = ""
     try:
-        res = requests.get(url, params={"$top": 60}, timeout=8)
+        res = requests.get(url, params={"$top": 300}, timeout=12)
         res.raise_for_status()
         data = res.json()
         if isinstance(data, list) and len(data) > 0:
+            if isinstance(data[0], dict):
+                first_keys_hint = ", ".join(list(data[0].keys())[:6])
             for item in data:
+                if not isinstance(item, dict):
+                    continue
+                trace = (
+                    item.get("Tracecode") or item.get("追溯號碼") or item.get("追溯碼") or ""
+                )
+                product = (
+                    item.get("ProductName") or item.get("產品名稱") or item.get("品名") or ""
+                )
+                producer = (
+                    item.get("Producer") or item.get("經營業者")
+                    or item.get("農產品經營業者") or item.get("農產品經營者") or ""
+                )
+                origin = (
+                    item.get("Place") or item.get("產地") or item.get("產地縣市") or ""
+                )
+                org = (
+                    item.get("CertificationName") or item.get("驗證機構") or ""
+                )
+                raw_expiry = (
+                    item.get("ValidDate") or item.get("ExpiryDate") or item.get("EndDate")
+                    or item.get("有效日期") or item.get("驗證有效期限")
+                    or item.get("有效期限") or item.get("ExpireDate") or item.get("認證到期日")
+                )
+                status_text, status_level = evaluate_cert_status(raw_expiry, is_sample=False)
+                origin_str = str(origin).strip() if origin else "未提供"
                 records.append({
-                    "追溯碼": item.get("Tracecode") or item.get("追溯號碼") or "TAP-API",
-                    "產品名稱": item.get("ProductName") or item.get("產品名稱") or "未標示",
-                    "生產者/農場": item.get("Producer") or item.get("經營業者") or "產銷履歷合作農場",
-                    "產地": item.get("Place") or item.get("產地") or "台灣",
-                    "驗證機構": item.get("CertificationName") or item.get("驗證機構") or "農業部認可驗證機構",
+                    "追溯碼": str(trace).strip() if trace else "未提供",
+                    "產品名稱": str(product).strip() if product else "未標示",
+                    "生產者/農場": str(producer).strip() if producer else "未標示",
+                    "產地": origin_str,
+                    "產地縣市": extract_county_from_origin(origin_str),
+                    "驗證機構": str(org).strip() if org else "未標示",
                     "政府認證標章": "產銷履歷 (TAP)",
-                    "效期狀態": "有效驗證中"
+                    "效期狀態": status_text,
+                    "效期等級": status_level,
+                    "資料來源類型": "官方 API",
                 })
-    except Exception:
-        pass
+        else:
+            api_err = "API 回傳空資料"
+    except Exception as e:
+        api_err = str(e)[:60]
 
-    sample_certs = [
-        {"追溯碼": "115098210442", "產品名稱": "履歷高麗菜 (甘藍)", "生產者/農場": "雲林西螺漢光果菜生產合作社", "產地": "雲林縣西螺鎮", "驗證機構": "財團法人農糧認證中心", "政府認證標章": "產銷履歷 (TAP)", "效期狀態": "有效驗證中"},
-        {"追溯碼": "115077319820", "產品名稱": "有機青江菜 (250g/包)", "生產者/農場": "桃園八德有機蔬菜產銷班", "產地": "桃園市八德區", "驗證機構": "慈心有機驗證股份有限公司", "政府認證標章": "台灣有機農產品", "效期狀態": "有效驗證中"},
-        {"追溯碼": "115066102938", "產品名稱": "履歷空心菜 (蕹菜)", "生產者/農場": "嘉義新港精緻農業合作社", "產地": "嘉義縣新港鄉", "驗證機構": "環球國際驗證股份有限公司", "政府認證標章": "產銷履歷 (TAP)", "效期狀態": "有效驗證中"},
-        {"追溯碼": "115055829104", "產品名稱": "履歷小白菜 (250g/包)", "生產者/農場": "雲林二崙青農蔬菜產銷班", "產地": "雲林縣二崙鄉", "驗證機構": "采園生態驗證有限公司", "政府認證標章": "產銷履歷 (TAP)", "效期狀態": "有效驗證中"},
-        {"追溯碼": "CAS-041209", "產品名稱": "嚴選截切花椰菜", "生產者/農場": "彰化溪湖農產加工中心", "產地": "彰化縣溪湖鎮", "驗證機構": "台灣優良農產品發展協會", "政府認證標章": "CAS 台灣優良農產品", "效期狀態": "有效驗證中"},
+    sample_raw = [
+        {"追溯碼": "115098210442", "產品名稱": "履歷高麗菜 (甘藍)", "生產者/農場": "雲林西螺漢光果菜生產合作社", "產地": "雲林縣西螺鎮", "驗證機構": "財團法人農糧認證中心", "政府認證標章": "產銷履歷 (TAP)"},
+        {"追溯碼": "115077319820", "產品名稱": "有機青江菜 (250g/包)", "生產者/農場": "桃園八德有機蔬菜產銷班", "產地": "桃園市八德區", "驗證機構": "慈心有機驗證股份有限公司", "政府認證標章": "台灣有機農產品"},
+        {"追溯碼": "115066102938", "產品名稱": "履歷空心菜 (蕹菜)", "生產者/農場": "嘉義新港精緻農業合作社", "產地": "嘉義縣新港鄉", "驗證機構": "環球國際驗證股份有限公司", "政府認證標章": "產銷履歷 (TAP)"},
+        {"追溯碼": "115055829104", "產品名稱": "履歷小白菜 (250g/包)", "生產者/農場": "雲林二崙青農蔬菜產銷班", "產地": "雲林縣二崙鄉", "驗證機構": "采園生態驗證有限公司", "政府認證標章": "產銷履歷 (TAP)"},
+        {"追溯碼": "CAS-041209", "產品名稱": "嚴選截切花椰菜", "生產者/農場": "彰化溪湖農產加工中心", "產地": "彰化縣溪湖鎮", "驗證機構": "台灣優良農產品發展協會", "政府認證標章": "CAS 台灣優良農產品"},
     ]
-    df = pd.DataFrame(sample_certs + records)
-    source_label = "農業部產銷履歷 API + 示範庫" if records else "示範認證資料庫"
+    sample_certs = []
+    for s in sample_raw:
+        st_text, st_level = evaluate_cert_status(None, is_sample=True)
+        sample_certs.append({
+            **s,
+            "產地縣市": extract_county_from_origin(s["產地"]),
+            "效期狀態": st_text,
+            "效期等級": st_level,
+            "資料來源類型": "示範範例",
+        })
+
+    # 官方 API 紀錄排在前面，示範範例放在最後
+    df = pd.DataFrame(records + sample_certs)
+    if not df.empty:
+        df = df.drop_duplicates(subset=["追溯碼", "產品名稱", "生產者/農場"]).reset_index(drop=True)
+
+    if records:
+        all_unmapped = all(r["產品名稱"] == "未標示" and r["追溯碼"] == "未提供" for r in records)
+        if all_unmapped:
+            source_label = f"農業部 API 有回應（{len(records)} 筆）但欄位待確認（{first_keys_hint}）+ 示範庫"
+        else:
+            source_label = f"農業部產銷履歷 API（{len(records)} 筆）+ 示範庫（{len(sample_certs)} 筆）"
+    else:
+        reason = f"API 暫無法讀取：{api_err}" if api_err else "API 無資料"
+        source_label = f"示範認證資料庫（{len(sample_certs)} 筆｜{reason}）"
     return df, source_label
 
 
@@ -1255,33 +1404,275 @@ with tab1:
 # ---------- TAB 2: 菜源與政府認證總查詢 ----------
 with tab2:
     st.markdown("### 🛡️ 台灣農產品菜源與政府認證查核中心")
-    search_q = st.text_input(
-        "搜尋認證資料",
-        placeholder="🔍 輸入蔬菜名稱、產地、農場或包裝上的「產銷履歷追溯碼」（例：高麗菜、雲林、有機、115098210442）",
-        label_visibility="collapsed"
+    st.caption(f"資料來源狀態：{tap_src}")
+
+    with st.expander("ℹ️ 資料來源說明與使用限制（為何無法自動對應各門市架上當批次農夫？）"):
+        st.markdown(
+            "1. **公開 API 邊界**：政府開放資料（如農業部產銷履歷 API）收錄的是驗證與農戶溯源紀錄，**不會公開全聯單一門市當下架上某包菜的批次對應**，該資訊僅印於實體包裝貼紙上。\n"
+            "2. **三類標籤區分**：本頁清楚標示 **官方 API**（即時抓取）、**示範範例**（系統內建測試用），以及下方連動 Tab 1 的 **門市實報**（實拍包裝輸入）。\n"
+            "3. **欄位與效期說明**：若官方 API 回傳紀錄未附到期欄位，系統會如實顯示「API 收錄（未附效期）」，不虛標為有效驗證中。"
+        )
+
+    # 確保欄位存在（防呆）
+    for col, default_val in [
+        ("產地縣市", "其他 / 未標示"),
+        ("資料來源類型", "示範範例"),
+        ("效期等級", "info"),
+    ]:
+        if col not in tap_df.columns:
+            tap_df[col] = default_val
+
+    # 清除篩選處理（必須在 widget 建立前執行）
+    if st.session_state.pop("pending_tab2_reset", False):
+        st.session_state.tab2_search = ""
+        st.session_state.tab2_cert = "全部標章"
+        st.session_state.tab2_county = "全部縣市"
+        st.session_state.tab2_org = "全部機構"
+        st.session_state.tab2_src = "全部來源"
+        st.session_state.tab2_page = 1
+
+    # 統計指標來源
+    api_cnt = int((tap_df["資料來源類型"] == "官方 API").sum())
+    demo_cnt = int((tap_df["資料來源類型"] == "示範範例").sum())
+    county_series_all = tap_df["產地縣市"].astype(str)
+    valid_county_cnt = int(county_series_all[~county_series_all.isin(["其他 / 未標示", "未提供", ""])].nunique())
+    org_series_all = tap_df["驗證機構"].astype(str)
+    valid_org_cnt = int(org_series_all[~org_series_all.isin(["未標示", "未提供", ""])].nunique())
+
+    reps_tab2 = st.session_state.retail_reports.copy() if "retail_reports" in st.session_state else pd.DataFrame()
+    for c in ["產地縣市", "包裝追溯碼"]:
+        if not reps_tab2.empty and c not in reps_tab2.columns:
+            reps_tab2[c] = ""
+    if not reps_tab2.empty:
+        real_trace_cnt = int(
+            reps_tab2["包裝追溯碼"].fillna("").astype(str).str.strip().ne("").sum()
+        )
+        real_origin_cnt = int(
+            reps_tab2["產地縣市"].fillna("").astype(str).str.strip().ne("").sum()
+        )
+    else:
+        real_trace_cnt, real_origin_cnt = 0, 0
+
+    tk1, tk2, tk3, tk4 = st.columns(4)
+    tk1.metric("總收錄認證筆數", f"{len(tap_df):,} 筆", delta=f"API {api_cnt} ・範例 {demo_cnt}")
+    tk2.metric("涵蓋產地縣市", f"{valid_county_cnt} 縣市", delta="政府認證庫統計")
+    tk3.metric("第三方驗證機構", f"{valid_org_cnt} 家", delta="不含未標示項目")
+    tk4.metric("門市實報紀錄", f"{len(reps_tab2)} 筆", delta=f"含追溯碼 {real_trace_cnt} ・含產地 {real_origin_cnt}")
+
+    st.markdown("")
+
+    # 多條件篩選區
+    cert_opts = ["全部標章"] + sorted(tap_df["政府認證標章"].dropna().astype(str).unique().tolist())
+    raw_counties = sorted(tap_df["產地縣市"].dropna().astype(str).unique().tolist())
+    if "其他 / 未標示" in raw_counties:
+        raw_counties = [c for c in raw_counties if c != "其他 / 未標示"] + ["其他 / 未標示"]
+    county_opts = ["全部縣市"] + raw_counties
+    org_opts = ["全部機構"] + sorted(tap_df["驗證機構"].dropna().astype(str).unique().tolist())
+    src_opts = ["全部來源", "官方 API", "示範範例"]
+
+    for key, opts in [
+        ("tab2_cert", cert_opts),
+        ("tab2_county", county_opts),
+        ("tab2_org", org_opts),
+        ("tab2_src", src_opts),
+    ]:
+        if key not in st.session_state or st.session_state[key] not in opts:
+            st.session_state[key] = opts[0]
+    if "tab2_search" not in st.session_state:
+        st.session_state.tab2_search = ""
+
+    with st.container(border=True):
+        q_col, btn_col = st.columns([4.2, 1])
+        search_q = q_col.text_input(
+            "搜尋認證資料",
+            key="tab2_search",
+            placeholder="🔍 搜尋蔬菜名稱、產地、農場、驗證機構或追溯碼（例：高麗菜、雲林、有機、115098210442）",
+            label_visibility="collapsed",
+        )
+        if btn_col.button("🔄 清除篩選", key="tab2_reset_btn", width="stretch"):
+            st.session_state.pending_tab2_reset = True
+            st.rerun()
+
+        f1, f2, f3, f4 = st.columns(4)
+        picked_cert = f1.selectbox("認證標章", cert_opts, key="tab2_cert")
+        picked_county = f2.selectbox("產地縣市", county_opts, key="tab2_county")
+        picked_org = f3.selectbox("驗證機構", org_opts, key="tab2_org")
+        picked_src = f4.selectbox("資料來源", src_opts, key="tab2_src")
+
+    # 套用篩選（臺/台統一 + regex=False 防特殊符號報錯）
+    filtered_tap = tap_df.copy()
+    if picked_cert != "全部標章":
+        filtered_tap = filtered_tap[filtered_tap["政府認證標章"].astype(str) == picked_cert]
+    if picked_county != "全部縣市":
+        filtered_tap = filtered_tap[filtered_tap["產地縣市"].astype(str) == picked_county]
+    if picked_org != "全部機構":
+        filtered_tap = filtered_tap[filtered_tap["驗證機構"].astype(str) == picked_org]
+    if picked_src != "全部來源":
+        filtered_tap = filtered_tap[filtered_tap["資料來源類型"].astype(str) == picked_src]
+
+    q_norm = search_q.strip().replace("臺", "台")
+    if q_norm:
+        search_cols = ["追溯碼", "產品名稱", "生產者/農場", "產地", "產地縣市", "驗證機構", "政府認證標章"]
+        existing_cols = [c for c in search_cols if c in filtered_tap.columns]
+        combined_text = (
+            filtered_tap[existing_cols]
+            .fillna("")
+            .astype(str)
+            .agg(" ".join, axis=1)
+            .str.replace("臺", "台", regex=False)
+        )
+        filtered_tap = filtered_tap[combined_text.str.contains(q_norm, case=False, na=False, regex=False)]
+
+    # 統計圖表（隨篩選結果動態更新）
+    ch1, ch2 = st.columns(2, gap="large")
+    with ch1:
+        with st.container(border=True):
+            st.markdown("#### 📊 主要產地縣市分布（Top 8）")
+            if not filtered_tap.empty:
+                c_counts = filtered_tap["產地縣市"].astype(str).value_counts().head(8)
+                st.bar_chart(c_counts, color="#15803D")
+            else:
+                st.info("目前篩選條件無資料可繪圖。")
+    with ch2:
+        with st.container(border=True):
+            ch_head, ch_mode = st.columns([1.3, 1])
+            ch_head.markdown("#### 🏛️ 認證與機構分布")
+            chart_dim = ch_mode.radio(
+                "統計維度",
+                ["認證標章", "驗證機構"],
+                horizontal=True,
+                key="tab2_chart_dim",
+                label_visibility="collapsed",
+            )
+            if not filtered_tap.empty:
+                dim_counts = filtered_tap[chart_dim].astype(str).value_counts().head(8)
+                st.bar_chart(dim_counts, color="#005BAC")
+            else:
+                st.info("目前篩選條件無資料可繪圖。")
+
+    # 結果控制列：筆數、檢視模式、每頁筆數、匯出 CSV
+    ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2.2, 1.4, 0.9, 1])
+    total_filtered = len(filtered_tap)
+    view_mode = ctrl2.radio(
+        "檢視模式",
+        ["卡片檢視", "表格檢視"],
+        horizontal=True,
+        key="tab2_view_mode",
+        label_visibility="collapsed",
     )
-    filtered_tap = tap_df
-    if search_q:
-        mask = tap_df.apply(lambda row: row.astype(str).str.contains(search_q, case=False).any(), axis=1)
-        filtered_tap = tap_df[mask]
-    st.caption(f"共檢索到 **{len(filtered_tap)} 筆** 政府驗證與農產溯源紀錄（顯示前 8 筆）")
-    for _, row in filtered_tap.head(8).iterrows():
-        st.markdown(f"""
-        <div class="tap-card">
-            <div>
-                <div style="font-size:1.12rem; font-weight:800; color:#0F172A; margin-bottom:6px;">
-                    🥬 {html.escape(str(row['產品名稱']))} {cert_badge_html(row['政府認證標章'])}
-                </div>
-                <div style="font-size:0.92rem; color:#334155; margin-bottom:4px;">
-                    🚜 <b>生產者 / 農場</b>：{html.escape(str(row['生產者/農場']))} ｜ 📍 <b>產地</b>：{html.escape(str(row['產地']))}
-                </div>
-                <div style="font-size:0.83rem; color:#64748B;">
-                    🔢 追溯碼：<code>{html.escape(str(row['追溯碼']))}</code> ｜ 🏛️ 驗證機構：{html.escape(str(row['驗證機構']))}
-                </div>
-            </div>
-            <div class="tap-status">✅ {html.escape(str(row['效期狀態']))}</div>
-        </div>
-        """, unsafe_allow_html=True)
+    page_size = ctrl3.selectbox(
+        "每頁筆數",
+        [10, 20, 50],
+        index=0,
+        format_func=lambda n: f"每頁 {n} 筆",
+        key="tab2_page_size",
+        label_visibility="collapsed",
+        disabled=(view_mode == "表格檢視"),
+    )
+    csv_bytes = filtered_tap.to_csv(index=False).encode("utf-8-sig")
+    ctrl4.download_button(
+        "⬇️ 匯出 CSV",
+        data=csv_bytes,
+        file_name="taiwan_cert_records.csv",
+        mime="text/csv",
+        width="stretch",
+        disabled=(total_filtered == 0),
+    )
+
+    # 重設/夾限頁碼，避免篩選後頁碼超界
+    filter_sig = (q_norm, picked_cert, picked_county, picked_org, picked_src, page_size)
+    if st.session_state.get("tab2_filter_sig") != filter_sig:
+        st.session_state.tab2_filter_sig = filter_sig
+        st.session_state.tab2_page = 1
+    total_pages = max(1, math.ceil(total_filtered / page_size))
+    current_page = min(max(1, int(st.session_state.get("tab2_page", 1))), total_pages)
+    st.session_state.tab2_page = current_page
+
+    start_idx = (current_page - 1) * page_size
+    end_idx = min(start_idx + page_size, total_filtered)
+    if total_filtered == 0:
+        ctrl1.caption("共檢索到 **0 筆** 紀錄")
+        st.info("找不到符合條件的認證紀錄，建議放寬篩選條件或點擊「清除篩選」。")
+    elif view_mode == "表格檢視":
+        ctrl1.caption(f"共檢索到 **{total_filtered:,} 筆** 紀錄（表格顯示全部篩選結果，可點擊欄標題排序）")
+        display_cols = [
+            c for c in ["資料來源類型", "產品名稱", "政府認證標章", "追溯碼", "產地縣市", "產地", "生產者/農場", "驗證機構", "效期狀態"]
+            if c in filtered_tap.columns
+        ]
+        st.dataframe(filtered_tap[display_cols], width="stretch", hide_index=True)
+    else:
+        ctrl1.caption(f"共檢索到 **{total_filtered:,} 筆** 紀錄（顯示第 **{start_idx + 1}–{end_idx}** 筆，第 {current_page} / {total_pages} 頁）")
+        page_df = filtered_tap.iloc[start_idx:end_idx]
+
+        status_cls_map = {
+            "ok": "tap-status",
+            "info": "tap-status tap-status-info",
+            "warn": "tap-status tap-status-warn",
+            "exp": "tap-status tap-status-exp",
+            "demo": "tap-status tap-status-demo",
+        }
+        status_icon_map = {
+            "ok": "✅",
+            "info": "ℹ️",
+            "warn": "⚠️",
+            "exp": "⛔",
+            "demo": "🧪",
+        }
+
+        for _, row in page_df.iterrows():
+            src_type = str(row.get("資料來源類型", "示範範例"))
+            src_cls = "src-api" if src_type == "官方 API" else "src-demo"
+            st_level = str(row.get("效期等級", "info"))
+            st_cls = status_cls_map.get(st_level, "tap-status tap-status-info")
+            st_icon = status_icon_map.get(st_level, "ℹ️")
+            card_html = (
+                f"<div class='tap-card'>"
+                f"<div class='tap-card-main'>"
+                f"<div class='tap-card-title'>"
+                f"🥬 {html.escape(str(row['產品名稱']))} "
+                f"{cert_badge_html(row['政府認證標章'])}"
+                f"<span class='src-tag {src_cls}'>{html.escape(src_type)}</span>"
+                f"</div>"
+                f"<div class='tap-card-row'>"
+                f"🚜 <b>生產者 / 農場</b>：{html.escape(str(row['生產者/農場']))} ｜ "
+                f"📍 <b>產地</b>：{html.escape(str(row['產地']))}"
+                f"</div>"
+                f"<div class='tap-card-foot'>"
+                f"🔢 追溯碼：<code class='tap-code'>{html.escape(str(row['追溯碼']))}</code> ｜ "
+                f"🏛️ 驗證機構：{html.escape(str(row['驗證機構']))}"
+                f"</div>"
+                f"</div>"
+                f"<div class='{st_cls}'>{st_icon} {html.escape(str(row['效期狀態']))}</div>"
+                f"</div>"
+            )
+            st.markdown(card_html, unsafe_allow_html=True)
+
+        if total_pages > 1:
+            p1, p2, p3 = st.columns([1, 2, 1])
+            if p1.button("⬅️ 上一頁", key="tab2_prev", disabled=(current_page <= 1), width="stretch"):
+                st.session_state.tab2_page = current_page - 1
+                st.rerun()
+            p2.markdown(
+                f"<div style='text-align:center; padding-top:8px; font-weight:700; color:#475569;'>"
+                f"第 {current_page} / {total_pages} 頁</div>",
+                unsafe_allow_html=True,
+            )
+            if p3.button("下一頁 ➡️", key="tab2_next", disabled=(current_page >= total_pages), width="stretch"):
+                st.session_state.tab2_page = current_page + 1
+                st.rerun()
+
+    # 連動 Tab 1：門市實報包裝溯源區
+    st.markdown("")
+    with st.expander(f"🛒 門市實報包裝溯源紀錄（共 {len(reps_tab2)} 筆｜含產地 {real_origin_cnt}・含追溯碼 {real_trace_cnt}）", expanded=False):
+        if reps_tab2.empty:
+            st.info("目前尚無門市實報紀錄，請先到 Tab 1「全台全聯互動地圖」選擇門市並回報。")
+        else:
+            st.caption("資料來自 Tab 1 的回報表單（永久保存於 retail_reports.csv）。想新增真實包裝追溯碼，直接到 Tab 1 填寫即可。")
+            show_rep_cols = [
+                c for c in ["門市名稱", "蔬菜名稱", "標示認證", "產地縣市", "包裝追溯碼", "全聯售價(元/包或顆)", "回報備註", "更新時間"]
+                if c in reps_tab2.columns
+            ]
+            st.dataframe(reps_tab2[show_rep_cols], width="stretch", hide_index=True)
 
 # ---------- TAB 3: AI 買菜與食安顧問 ----------
 with tab3:
