@@ -1,6 +1,7 @@
 import html
 import math
 import os
+import zlib
 from datetime import datetime, timedelta
 
 import folium
@@ -259,6 +260,30 @@ div[data-testid="stMetricValue"] {
 .cert-org { background: #FEF3C7; color: #B45309; border: 1px solid #FCD34D; }
 .cert-cas { background: #DBEAFE; color: #1D4ED8; border: 1px solid #93C5FD; }
 .cert-gen { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
+/* 資料來源與作物分類小標籤 */
+.src-tag {
+    display: inline-block;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    margin-left: 6px;
+}
+.src-real { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
+.src-api  { background: #E0F2FE; color: #0369A1; border: 1px solid #7DD3FC; }
+.src-demo { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
+.cat-pill {
+    display: inline-block;
+    background: #F8FAFC;
+    color: #475569;
+    border: 1px solid #E2E8F0;
+    border-radius: 6px;
+    padding: 1px 7px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    margin-left: 6px;
+    vertical-align: middle;
+}
 
 /* 認證查詢大卡片 (Tab 2) */
 .tap-card {
@@ -536,50 +561,198 @@ def fetch_tap_certifications():
     return df, source_label
 
 
+SAMPLE_TRACE_CODES = {
+    "115098210442", "115077319820", "115066102938", "115055829104", "CAS-041209"
+}
+
+REGION_GROUPS = [
+    ["台北市", "新北市", "基隆市", "桃園市", "新竹市", "新竹縣", "宜蘭縣"],
+    ["苗栗縣", "台中市", "彰化縣", "南投縣", "雲林縣"],
+    ["嘉義市", "嘉義縣", "台南市", "高雄市", "屏東縣", "澎湖縣"],
+    ["花蓮縣", "台東縣"],
+    ["金門縣", "連江縣", "澎湖縣"],
+]
+
+# 12 項常見全聯蔬果（每類 3 項，對齊 Tab 4 漲價預測分類）
+STAPLE_ITEMS = [
+    # 短期葉菜類
+    {"name": "🥗 有機青江菜 (250g/包)", "report_name": "青江菜", "category": "短期葉菜類",
+     "ws_kw": "青江", "report_kw": "青江", "match_name_kw": "青江", "tap_kw": "青江",
+     "weight_kg": 0.25, "def_ws": 29.4, "def_origin": "桃園市八德區", "def_farm": "八德有機蔬菜產銷班",
+     "def_cert": "台灣有機農產品", "def_code": "115077319820"},
+    {"name": "🌿 履歷空心菜 (250g/包)", "report_name": "空心菜 (蕹菜)", "category": "短期葉菜類",
+     "ws_kw": "蕹菜", "report_kw": "蕹菜", "match_name_kw": "蕹菜|空心菜", "tap_kw": "蕹菜|空心菜",
+     "weight_kg": 0.25, "def_ws": 38.0, "def_origin": "嘉義縣新港鄉", "def_farm": "新港精緻農業合作社",
+     "def_cert": "產銷履歷 (TAP)", "def_code": "115066102938"},
+    {"name": "🌱 履歷小白菜 (250g/包)", "report_name": "小白菜", "category": "短期葉菜類",
+     "ws_kw": "小白菜", "report_kw": "小白菜", "match_name_kw": "小白菜", "tap_kw": "小白菜",
+     "weight_kg": 0.25, "def_ws": 31.0, "def_origin": "雲林縣二崙鄉", "def_farm": "二崙青農產銷班",
+     "def_cert": "產銷履歷 (TAP)", "def_code": "115055829104"},
+    # 高冷／包葉菜
+    {"name": "🥬 履歷高麗菜 (約 1.2kg/顆)", "report_name": "甘藍 (高麗菜)", "category": "高冷／包葉菜",
+     "ws_kw": "甘藍", "report_kw": "甘藍", "match_name_kw": "甘藍|高麗菜", "tap_kw": "甘藍|高麗菜",
+     "weight_kg": 1.20, "def_ws": 26.5, "def_origin": "雲林縣西螺鎮", "def_farm": "漢光果菜生產合作社",
+     "def_cert": "產銷履歷 (TAP)", "def_code": "115098210442"},
+    {"name": "🥦 嚴選花椰菜 (約 450g/顆)", "report_name": "花椰菜", "category": "高冷／包葉菜",
+     "ws_kw": "花椰菜", "report_kw": "花椰菜", "match_name_kw": "花椰菜", "tap_kw": "花椰菜",
+     "weight_kg": 0.45, "def_ws": 48.5, "def_origin": "彰化縣溪湖鎮", "def_farm": "溪湖農產加工中心",
+     "def_cert": "CAS 台灣優良農產品", "def_code": "CAS-041209"},
+    {"name": "🥬 包心大白菜 (約 900g/顆)", "report_name": "大白菜 (包心白)", "category": "高冷／包葉菜",
+     "ws_kw": "包心|大白菜|結球白", "report_kw": "包心|大白菜", "match_name_kw": "大白菜|包心|結球白", "tap_kw": "大白菜|包心|結球白",
+     "weight_kg": 0.90, "def_ws": 24.0, "def_origin": "雲林縣（主產區參考）", "def_farm": "待 API / 門市實報補齊",
+     "def_cert": "一般生鮮", "def_code": "DEMO-CAB"},
+    # 瓜果／水果類
+    {"name": "🥒 小黃瓜 (約 300g/盒)", "report_name": "小黃瓜 (花胡瓜)", "category": "瓜果／水果類",
+     "ws_kw": "花胡瓜|胡瓜", "report_kw": "胡瓜", "match_name_kw": "小黃瓜|胡瓜", "tap_kw": "小黃瓜|花胡瓜|胡瓜",
+     "weight_kg": 0.30, "def_ws": 45.0, "def_origin": "雲林／屏東（主產區參考）", "def_farm": "待 API / 門市實報補齊",
+     "def_cert": "一般生鮮", "def_code": "DEMO-CUC"},
+    {"name": "🍅 牛番茄 (約 600g/盒)", "report_name": "牛番茄 (番茄)", "category": "瓜果／水果類",
+     "ws_kw": "番茄", "report_kw": "番茄", "match_name_kw": "番茄", "tap_kw": "番茄",
+     "weight_kg": 0.60, "def_ws": 50.0, "def_origin": "嘉義／南投（主產區參考）", "def_farm": "待 API / 門市實報補齊",
+     "def_cert": "一般生鮮", "def_code": "DEMO-TOM"},
+    {"name": "🍌 香蕉 (約 600g/串)", "report_name": "香蕉", "category": "瓜果／水果類",
+     "ws_kw": "香蕉", "report_kw": "香蕉", "match_name_kw": "香蕉", "tap_kw": "香蕉",
+     "weight_kg": 0.60, "def_ws": 36.0, "def_origin": "屏東／高雄（主產區參考）", "def_farm": "待 API / 門市實報補齊",
+     "def_cert": "一般生鮮", "def_code": "DEMO-BAN"},
+    # 根莖／菇類（避險）
+    {"name": "🥕 紅蘿蔔 (約 600g/袋)", "report_name": "紅蘿蔔 (胡蘿蔔)", "category": "根莖／菇類（避險）",
+     "ws_kw": "胡蘿蔔", "report_kw": "胡蘿蔔", "match_name_kw": "紅蘿蔔|胡蘿蔔", "tap_kw": "胡蘿蔔|紅蘿蔔",
+     "weight_kg": 0.60, "def_ws": 22.0, "def_origin": "雲林／彰化（主產區參考）", "def_farm": "待 API / 門市實報補齊",
+     "def_cert": "一般生鮮", "def_code": "DEMO-CAR"},
+    {"name": "🧅 洋蔥 (約 600g/袋)", "report_name": "洋蔥", "category": "根莖／菇類（避險）",
+     "ws_kw": "洋蔥", "report_kw": "洋蔥", "match_name_kw": "洋蔥", "tap_kw": "洋蔥",
+     "weight_kg": 0.60, "def_ws": 28.0, "def_origin": "屏東／彰化（主產區參考）", "def_farm": "待 API / 門市實報補齊",
+     "def_cert": "一般生鮮", "def_code": "DEMO-ONI"},
+    {"name": "🍄 金針菇 (約 200g/包)", "report_name": "金針菇", "category": "根莖／菇類（避險）",
+     "ws_kw": "金針菇", "report_kw": "金針菇", "match_name_kw": "金針菇", "tap_kw": "金針菇",
+     "weight_kg": 0.20, "def_ws": 58.0, "def_origin": "台中霧峰一帶（主產區參考）", "def_farm": "待 API / 門市實報補齊",
+     "def_cert": "一般生鮮", "def_code": "DEMO-MUSH"},
+]
+
+
+def get_region_counties(county):
+    c_norm = str(county).replace("臺", "台")
+    for group in REGION_GROUPS:
+        if any(g[:2] == c_norm[:2] for g in group):
+            return group
+    return []
+
+
+def pick_regional_tap_row(tap_df, tap_kw, store_county, store_id, item_key):
+    if tap_df is None or tap_df.empty or "產品名稱" not in tap_df.columns:
+        return None, ""
+    matched = tap_df[tap_df["產品名稱"].astype(str).str.contains(tap_kw, case=False, na=False)]
+    if matched.empty:
+        return None, ""
+
+    # 優先使用非示範庫的 API 紀錄
+    non_sample = matched[~matched["追溯碼"].astype(str).str.strip().isin(SAMPLE_TRACE_CODES)]
+    pool = non_sample if not non_sample.empty else matched
+
+    match_scope = "同品類參考"
+    if "產地" in pool.columns:
+        origin_norm = pool["產地"].astype(str).str.replace("臺", "台", regex=False)
+        county_short = str(store_county).replace("臺", "台")[:2]
+        if county_short:
+            same_county = pool[origin_norm.str.contains(county_short, na=False)]
+            if not same_county.empty:
+                pool = same_county
+                match_scope = "同縣市參考"
+            else:
+                region_counties = get_region_counties(store_county)
+                if region_counties:
+                    pattern = "|".join(c[:2] for c in region_counties)
+                    same_region = pool[origin_norm.str.contains(pattern, na=False)]
+                    if not same_region.empty:
+                        pool = same_region
+                        match_scope = "同區域參考"
+
+    # 依門市 ID 與品項做穩定雜湊，避免所有門市都顯示同一筆 iloc[0]
+    seed = f"{store_id}_{item_key}".encode("utf-8")
+    idx = zlib.crc32(seed) % len(pool)
+    return pool.iloc[idx], match_scope
+
+
 def build_store_veggie_items(store_row, wholesale_df, tap_df, reports_df):
-    market_kw = store_row["對應批發市場"]
-    store_name = store_row["門市名稱"]
+    market_kw = str(store_row["對應批發市場"])
+    store_name = str(store_row["門市名稱"])
+    store_id = str(store_row.get("門市ID", store_name))
+    store_county = str(store_row.get("縣市", ""))
+
     local_ws = wholesale_df[wholesale_df["市場名稱"].str.contains(market_kw, na=False)]
     if local_ws.empty:
         local_ws = wholesale_df
 
-    staples = [
-        ("🥬 履歷高麗菜 (約 1.2kg/顆)", "甘藍", 1.20, "雲林縣西螺鎮", "漢光果菜生產合作社", "產銷履歷 (TAP)", "115098210442"),
-        ("🥗 有機青江菜 (250g/包)", "青江", 0.25, "桃園市八德區", "八德有機蔬菜產銷班", "台灣有機農產品", "115077319820"),
-        ("🌿 履歷空心菜 (250g/包)", "蕹菜", 0.25, "嘉義縣新港鄉", "新港精緻農業合作社", "產銷履歷 (TAP)", "115066102938"),
-        ("🌱 履歷小白菜 (250g/包)", "小白菜", 0.25, "雲林縣二崙鄉", "二崙青農產銷班", "產銷履歷 (TAP)", "115055829104"),
-        ("🥦 嚴選花椰菜 (約 450g/顆)", "花椰菜", 0.45, "彰化縣溪湖鎮", "溪湖農產加工中心", "CAS 台灣優良農產品", "CAS-041209"),
-    ]
-    store_reports = reports_df[reports_df["門市名稱"] == store_name]
+    store_reports = pd.DataFrame()
+    if reports_df is not None and not reports_df.empty and "門市名稱" in reports_df.columns:
+        store_reports = reports_df[reports_df["門市名稱"].astype(str) == store_name]
+
     items = []
-    for veg_name, kw, weight_kg, def_origin, def_farm, def_cert, def_code in staples:
-        matched_ws = local_ws[local_ws["作物名稱"].str.contains(kw, na=False)]
+    for spec in STAPLE_ITEMS:
+        matched_ws = local_ws[local_ws["作物名稱"].str.contains(spec["ws_kw"], na=False)]
         if matched_ws.empty:
-            matched_ws = wholesale_df[wholesale_df["作物名稱"].str.contains(kw, na=False)]
-        ws_price = round(float(matched_ws["平均價"].mean()), 1) if not matched_ws.empty else 32.0
+            matched_ws = wholesale_df[wholesale_df["作物名稱"].str.contains(spec["ws_kw"], na=False)]
+        ws_price = round(float(matched_ws["平均價"].mean()), 1) if not matched_ws.empty else spec["def_ws"]
 
-        matched_tap = tap_df[tap_df["產品名稱"].str.contains(kw, na=False)]
-        if not matched_tap.empty:
-            t_row = matched_tap.iloc[0]
-            origin, farm, cert, trace_code = t_row["產地"], t_row["生產者/農場"], t_row["政府認證標章"], t_row["追溯碼"]
-        else:
-            origin, farm, cert, trace_code = def_origin, def_farm, def_cert, def_code
+        rep = pd.DataFrame()
+        if not store_reports.empty:
+            rep_mask = (
+                (store_reports["對應批發關鍵字"].astype(str) == spec["report_kw"])
+                | store_reports["蔬菜名稱"].astype(str).str.contains(spec["match_name_kw"], case=False, na=False)
+            )
+            rep = store_reports[rep_mask]
 
-        rep = store_reports[store_reports["對應批發關鍵字"].str.contains(kw, na=False)]
         if not rep.empty:
             r0 = rep.iloc[0]
             is_real = True
-            price_label = f"NT$ {int(r0['全聯售價(元/包或顆)'])} ・門市實報"
-            note = str(r0["回報備註"])
-            cert = str(r0["標示認證"])
+            price_num = pd.to_numeric(r0.get("全聯售價(元/包或顆)"), errors="coerce")
+            price_val = int(round(price_num)) if pd.notna(price_num) else 0
+            price_label = f"NT$ {price_val} ・門市實報"
+            cert = str(r0["標示認證"]) if pd.notna(r0.get("標示認證")) else "未標示"
+
+            raw_origin = r0.get("產地縣市", "")
+            raw_trace = r0.get("包裝追溯碼", "")
+            rep_origin = str(raw_origin).strip() if pd.notna(raw_origin) else ""
+            rep_trace = str(raw_trace).strip() if pd.notna(raw_trace) else ""
+
+            origin = rep_origin if rep_origin else "未填寫（依實際包裝為準）"
+            farm = "門市包裝實報" if (rep_origin or rep_trace) else "未填寫（本次實報僅記價格）"
+            trace_code = rep_trace if rep_trace else "未填寫"
+            raw_note = r0.get("回報備註", "")
+            note = str(raw_note).strip() if pd.notna(raw_note) and str(raw_note).strip() else "門市實拍回報"
+            source_type = "real"
+            source_label = "門市實報"
         else:
             is_real = False
-            est_price = max(25, int(round(ws_price * weight_kg * 2.4)))
+            est_price = max(25, int(round(ws_price * spec["weight_kg"] * 2.4)))
             price_label = f"約 NT$ {est_price} ・參考價"
             note = f"依{market_kw}批發均價推估"
 
+            t_row, match_scope = pick_regional_tap_row(
+                tap_df, spec["tap_kw"], store_county, store_id, spec["report_kw"]
+            )
+            if t_row is not None:
+                origin = str(t_row["產地"])
+                farm = str(t_row["生產者/農場"])
+                cert = str(t_row["政府認證標章"])
+                trace_code = str(t_row["追溯碼"])
+                if trace_code.strip() in SAMPLE_TRACE_CODES or trace_code.startswith("DEMO-"):
+                    source_type = "demo"
+                    source_label = "示範範例（非即時批次）"
+                else:
+                    source_type = "api"
+                    source_label = f"API {match_scope}（非即時批次）"
+            else:
+                origin = spec["def_origin"]
+                farm = spec["def_farm"]
+                cert = spec["def_cert"]
+                trace_code = spec["def_code"]
+                source_type = "demo"
+                source_label = "主產區參考範例（非即時批次）"
+
         items.append({
-            "name": veg_name,
+            "name": spec["name"],
+            "category": spec["category"],
             "is_real": is_real,
             "price_label": price_label,
             "ws_price": ws_price,
@@ -588,8 +761,14 @@ def build_store_veggie_items(store_row, wholesale_df, tap_df, reports_df):
             "farm": farm,
             "cert": cert,
             "trace_code": trace_code,
+            "source_type": source_type,
+            "source_label": source_label,
             "note": note,
         })
+
+    # 排序：門市實報 > 官方 API 參考 > 示範範例
+    priority = {"real": 0, "api": 1, "demo": 2}
+    items.sort(key=lambda x: priority.get(x["source_type"], 3))
     return items
 
 
@@ -599,14 +778,17 @@ def build_store_veggie_items(store_row, wholesale_df, tap_df, reports_df):
 def load_retail_reports():
     if os.path.exists(REPORTS_CSV_FILE):
         try:
-            return pd.read_csv(REPORTS_CSV_FILE)
+            df = pd.read_csv(REPORTS_CSV_FILE)
+            for col in ["產地縣市", "包裝追溯碼"]:
+                if col not in df.columns:
+                    df[col] = ""
+            return df
         except Exception:
             pass
-
     default_df = pd.DataFrame([
-        {"門市名稱": "全聯福利中心 淡水學府店", "蔬菜名稱": "甘藍 (高麗菜)", "對應批發關鍵字": "甘藍", "全聯售價(元/包或顆)": 69, "約略重量(公斤)": 1.2, "標示認證": "產銷履歷 (TAP)", "回報備註": "架上常態價", "更新時間": "2026-12-26 10:30"},
-        {"門市名稱": "全聯福利中心 中壢內壢店", "蔬菜名稱": "有機青江菜", "對應批發關鍵字": "青江", "全聯售價(元/包或顆)": 39, "約略重量(公斤)": 0.25, "標示認證": "台灣有機農產品", "回報備註": "250g 小包裝", "更新時間": "2026-12-26 11:15"},
-        {"門市名稱": "全聯福利中心 台北信義松隆店", "蔬菜名稱": "履歷空心菜", "對應批發關鍵字": "蕹菜", "全聯售價(元/包或顆)": 25, "約略重量(公斤)": 0.25, "標示認證": "產銷履歷 (TAP)", "回報備註": "🏷️ 惜食 6 折貼紙", "更新時間": "2026-12-26 14:20"},
+        {"門市名稱": "全聯福利中心 淡水學府店", "蔬菜名稱": "甘藍 (高麗菜)", "對應批發關鍵字": "甘藍", "全聯售價(元/包或顆)": 69, "約略重量(公斤)": 1.2, "標示認證": "產銷履歷 (TAP)", "產地縣市": "", "包裝追溯碼": "", "回報備註": "架上常態價", "更新時間": "2026-12-26 10:30"},
+        {"門市名稱": "全聯福利中心 中壢內壢店", "蔬菜名稱": "有機青江菜", "對應批發關鍵字": "青江", "全聯售價(元/包或顆)": 39, "約略重量(公斤)": 0.25, "標示認證": "台灣有機農產品", "產地縣市": "", "包裝追溯碼": "", "回報備註": "250g 小包裝", "更新時間": "2026-12-26 11:15"},
+        {"門市名稱": "全聯福利中心 台北信義松隆店", "蔬菜名稱": "履歷空心菜", "對應批發關鍵字": "蕹菜", "全聯售價(元/包或顆)": 25, "約略重量(公斤)": 0.25, "標示認證": "產銷履歷 (TAP)", "產地縣市": "", "包裝追溯碼": "", "回報備註": "🏷️ 惜食 6 折貼紙", "更新時間": "2026-12-26 14:20"},
     ])
     default_df.to_csv(REPORTS_CSV_FILE, index=False, encoding="utf-8-sig")
     return default_df
@@ -962,58 +1144,107 @@ with tab1:
                     st.rerun()
 
     # 右側資訊區：美編生鮮卡片清單（徹底解決表格太擠被截斷的問題）
-    with col_detail:
+    :with col_detail:
         if st.session_state.selected_store_id is None and not map_stores.empty:
             st.session_state.selected_store_id = map_stores.iloc[0]["門市ID"]
         matched_store = stores_df[stores_df["門市ID"] == st.session_state.selected_store_id]
         store_row = matched_store.iloc[0] if not matched_store.empty else stores_df.iloc[0]
+
+        items = build_store_veggie_items(store_row, wholesale_df, tap_df, st.session_state.retail_reports)
+        n_real = sum(1 for x in items if x["source_type"] == "real")
+        n_api = sum(1 for x in items if x["source_type"] == "api")
+        n_demo = sum(1 for x in items if x["source_type"] == "demo")
 
         st.markdown(f"""
         <div class="store-header-card">
             <div class="store-title">🛒 {html.escape(str(store_row['門市名稱']))}</div>
             <div class="store-meta">
                 📍 <b>門市位置</b>：{html.escape(str(store_row['地址']))}<br>
-                🏛️ <b>行情對照</b>：{html.escape(str(store_row['縣市']))} ⇄ {html.escape(str(store_row['對應批發市場']))}批發市場
+                🏛️ <b>行情對照</b>：{html.escape(str(store_row['縣市']))} ⇄ {html.escape(str(store_row['對應批發市場']))}批發市場<br>
+                📦 <b>品項來源</b>：共 {len(items)} 項 ｜ 實報 {n_real} ・API 參考 {n_api} ・範例 {n_demo}
             </div>
         </div>
         """, unsafe_allow_html=True)
 
-        items = build_store_veggie_items(store_row, wholesale_df, tap_df, st.session_state.retail_reports)
-        for item in items:
-            price_cls = "price-real" if item["is_real"] else "price-est"
-            st.markdown(f"""
-            <div class="veggie-card">
-                <div class="veggie-top">
-                    <div class="veggie-name">{html.escape(item['name'])}</div>
-                    <div class="{price_cls}">{html.escape(item['price_label'])}</div>
-                </div>
-                <div class="veggie-sub">
-                    {cert_badge_html(item['cert'])}<span style="color:#64748B;">追溯碼：{html.escape(str(item['trace_code']))}</span><br>
-                    🚜 <b>菜的來源地</b>：{html.escape(str(item['origin']))}（{html.escape(str(item['farm']))}）<br>
-                    📊 <b>鄰近批發均價</b>：NT$ {item['ws_price']} / 公斤 ｜ 📝 {html.escape(item['note'])}
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+        # 篩選列：依 Tab 4 四大分類篩選 + 只看實報
+        fc1, fc2 = st.columns([1.4, 1])
+        cat_opts = ["全部分類"] + list(dict.fromkeys(it["category"] for it in STAPLE_ITEMS))
+        picked_cat = fc1.selectbox("分類篩選", cat_opts, key="tab1_cat_filter", label_visibility="collapsed")
+        only_real = fc2.checkbox("只看門市實報", value=False, key="tab1_only_real")
 
-        with st.expander(f"➕ 回報「{store_row['門市名稱']}」今日實際架上菜價 / 6 折貼紙"):
+        view_items = items
+        if picked_cat != "全部分類":
+            view_items = [x for x in view_items if x["category"] == picked_cat]
+        if only_real:
+            view_items = [x for x in view_items if x["is_real"]]
+
+        st.caption("ℹ️ 標示「非即時批次」者為依區域與品類配對之政府 API／參考資料；實拍包裝後可用下方表單覆蓋為門市實報。")
+
+        with st.container(height=470):
+            if not view_items:
+                st.info("目前篩選條件下尚無品項，可切換回「全部分類」或取消勾選「只看門市實報」。")
+            for item in view_items:
+                price_cls = "price-real" if item["is_real"] else "price-est"
+                src_cls = {
+                    "real": "src-real",
+                    "api": "src-api",
+                    "demo": "src-demo",
+                }.get(item["source_type"], "src-demo")
+                st.markdown(f"""
+                <div class="veggie-card">
+                    <div class="veggie-top">
+                        <div class="veggie-name">
+                            {html.escape(item['name'])}
+                            <span class="cat-pill">{html.escape(item['category'])}</span>
+                        </div>
+                        <div class="{price_cls}">{html.escape(item['price_label'])}</div>
+                    </div>
+                    <div class="veggie-sub">
+                        {cert_badge_html(item['cert'])}<span style="color:#64748B;">追溯碼：{html.escape(str(item['trace_code']))}</span><span class="src-tag {src_cls}">{html.escape(item['source_label'])}</span><br>
+                        🚜 <b>菜的來源地</b>：{html.escape(str(item['origin']))}（{html.escape(str(item['farm']))}）<br>
+                        📊 <b>鄰近批發均價</b>：NT$ {item['ws_price']} / 公斤 ｜ 📝 {html.escape(item['note'])}
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+        with st.expander(f"➕ 回報「{store_row['門市名稱']}」今日實際架上菜價 / 包裝溯源"):
             with st.form("store_report_form"):
+                report_veg_options = [it["report_name"] for it in STAPLE_ITEMS]
+                report_kw_map = {it["report_name"]: it["report_kw"] for it in STAPLE_ITEMS}
+
                 rc1, rc2 = st.columns(2)
-                r_veg = rc1.selectbox("選擇蔬菜", ["甘藍 (高麗菜)", "青江菜", "空心菜 (蕹菜)", "小白菜", "花椰菜"])
-                kw_map = {"甘藍 (高麗菜)": "甘藍", "青江菜": "青江", "空心菜 (蕹菜)": "蕹菜", "小白菜": "小白菜", "花椰菜": "花椰菜"}
+                r_veg = rc1.selectbox("選擇蔬果", report_veg_options)
                 r_price = rc2.number_input("全聯實際售價 (元)", min_value=1, value=35)
+
                 rc3, rc4 = st.columns(2)
-                r_weight = rc3.number_input("約略重量 (公斤)", min_value=0.05, value=0.25, step=0.05)
-                r_cert = rc4.selectbox("包裝政府認證", ["產銷履歷 (TAP)", "台灣有機農產品", "CAS 台灣優良農產品", "一般生鮮"])
+                r_weight = rc3.number_input(
+                    "約略重量 (公斤)",
+                    min_value=0.05,
+                    value=0.25,
+                    step=0.05,
+                    help="參考：葉菜小包約 0.25、花椰菜約 0.45、大白菜約 0.9、高麗菜約 1.2"
+                )
+                r_cert = rc4.selectbox(
+                    "包裝政府認證",
+                    ["產銷履歷 (TAP)", "台灣有機農產品", "CAS 台灣優良農產品", "臺灣農產品生產追溯 (QR)", "一般生鮮"]
+                )
+
+                rc5, rc6 = st.columns(2)
+                r_origin = rc5.text_input("包裝產地（選填）", placeholder="例：雲林縣西螺鎮")
+                r_trace = rc6.text_input("包裝追溯碼（選填）", placeholder="例：115098210442")
+
                 r_note = st.text_input("備註", value="門市實拍回報（含惜食貼紙可註明）")
                 if st.form_submit_button("💾 送出並永久存檔 (CSV)", type="primary", width="stretch"):
                     new_row = pd.DataFrame([{
                         "門市名稱": store_row["門市名稱"],
                         "蔬菜名稱": r_veg,
-                        "對應批發關鍵字": kw_map[r_veg],
+                        "對應批發關鍵字": report_kw_map[r_veg],
                         "全聯售價(元/包或顆)": r_price,
                         "約略重量(公斤)": r_weight,
                         "標示認證": r_cert,
-                        "回報備註": r_note,
+                        "產地縣市": r_origin.strip(),
+                        "包裝追溯碼": r_trace.strip(),
+                        "回報備註": r_note.strip(),
                         "更新時間": datetime.now().strftime("%Y-%m-%d %H:%M")
                     }])
                     st.session_state.retail_reports = pd.concat([new_row, st.session_state.retail_reports], ignore_index=True)
