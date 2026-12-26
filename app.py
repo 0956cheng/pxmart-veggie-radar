@@ -1539,7 +1539,7 @@ with tab2:
             ch_head.markdown("#### 🏛️ 認證與機構分布")
             chart_dim = ch_mode.radio(
                 "統計維度",
-                ["認證標章", "驗證機構"],
+                ["政府認證標章", "驗證機構"],
                 horizontal=True,
                 key="tab2_chart_dim",
                 label_visibility="collapsed",
