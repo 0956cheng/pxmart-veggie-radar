@@ -3025,7 +3025,7 @@ with tab2:
     with st.container(border=True):
         tc1, tc2 = st.columns([1.4, 1], vertical_alignment="center")
         area_name = tc1.selectbox("📍 選擇要監測的台灣農產主產地：", list(PRODUCTION_AREAS.keys()))
-        sim_mode = tc2.toggle("🧪 開啟颱風／豪雨情境模擬模式（簡報 Demo 專用）", value=False)
+        sim_mode = tc2.toggle("🧪 開啟颱風／豪雨情境模擬模式", value=False)
     area_info = PRODUCTION_AREAS[area_name]
 
     forecast_df, fc_src = fetch_area_forecast(area_info["lat"], area_info["lon"])
