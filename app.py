@@ -25,6 +25,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STORES_CACHE_FILE = os.path.join(BASE_DIR, "pxmart_stores_cache.csv")
 REPORTS_CSV_FILE = os.path.join(BASE_DIR, "retail_reports.csv")
 TAP_CACHE_FILE = os.path.join(BASE_DIR, "tap_certs_cache.csv")
+WHOLESALE_14D_CACHE_FILE = os.path.join(BASE_DIR, "wholesale_14d_cache.csv")
+TYPHOON_IMPACT_CACHE_FILE = os.path.join(BASE_DIR, "typhoon_price_impact_cache.csv")
 
 # ==========================================
 # 🎨 全站客製化 CSS 美編（生鮮森林綠 × 全聯藍 × 現代卡片風）
@@ -429,6 +431,20 @@ div[data-testid="stMetricValue"] {
     color: #334155;
     font-family: monospace;
 }
+.basket-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 10px;
+    margin: 4px 0;
+    border-radius: 8px;
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    font-size: 0.88rem;
+}
+.trend-up { color: #B91C1C; font-weight: 700; }
+.trend-down { color: #15803D; font-weight: 700; }
+.trend-flat { color: #475569; font-weight: 700; }
 
 /* AI 顧問回覆盒 (Tab 3) */
 .ai-box {
@@ -1114,14 +1130,34 @@ def fetch_area_forecast(lat, lon):
 
 
 @st.cache_data(ttl=86400)
+def load_typhoon_price_impact():
+    """讀取本地離線腳本產出的歷史颱風真實菜價實證 CSV。"""
+    if os.path.exists(TYPHOON_IMPACT_CACHE_FILE):
+        try:
+            df = pd.read_csv(TYPHOON_IMPACT_CACHE_FILE)
+            if not df.empty and "事件名稱" in df.columns:
+                return df
+        except Exception:
+            pass
+    return pd.DataFrame()
+
+
+@st.cache_data(ttl=86400)
 def fetch_historical_weather_events(lat, lon):
     url = "https://archive-api.open-meteo.com/v1/archive"
     end_limit = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
-    params = {"latitude": lat, "longitude": lon, "start_date": "2024-01-01", "end_date": end_limit, "daily": "precipitation_sum,wind_gusts_10m_max", "timezone": "Asia/Taipei"}
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "start_date": "2024-01-01",
+        "end_date": end_limit,
+        "daily": "precipitation_sum,wind_gusts_10m_max",
+        "timezone": "Asia/Taipei",
+    }
     archive_df = None
     src_label = "內建歷史氣象基準"
     try:
-        res = requests.get(url, params=params, timeout=8)
+        res = requests.get(url, params=params, timeout=12)
         res.raise_for_status()
         d = res.json()["daily"]
         archive_df = pd.DataFrame({
@@ -1133,7 +1169,14 @@ def fetch_historical_weather_events(lat, lon):
     except Exception:
         pass
 
+    impact_df = load_typhoon_price_impact()
+    impact_map = {}
+    if not impact_df.empty:
+        for _, ir in impact_df.iterrows():
+            impact_map[str(ir["事件名稱"]).strip()] = ir
+
     enriched = []
+    real_ev_cnt = 0
     for ev in HISTORICAL_EVENTS:
         rain_3d, wind_max = ev["fallback_rain"], ev["fallback_wind"]
         if archive_df is not None:
@@ -1141,8 +1184,38 @@ def fetch_historical_weather_events(lat, lon):
             if not sub.empty and float(sub["wind"].max()) > 0:
                 rain_3d = round(float(sub["rain"].sum()), 1)
                 wind_max = round(float(sub["wind"].max()), 1)
-        enriched.append({**ev, "歷史3日雨量(mm)": rain_3d, "歷史最大陣風(km/h)": wind_max})
-    return pd.DataFrame(enriched), src_label
+
+        rec = dict(ev)
+        price_src = "參考基準"
+        ir = impact_map.get(ev["事件名稱"])
+        emp_fields = 0
+        if ir is not None:
+            for prefix in ("leafy", "cabbage", "fruit", "root"):
+                val = pd.to_numeric(ir.get(f"{prefix}_surge"), errors="coerce")
+                if pd.notna(val):
+                    rec[f"{prefix}_surge"] = round(float(val), 1)
+                    emp_fields += 1
+                for suf in ("base", "peak", "peak_date", "avg_surge", "n_days"):
+                    rec[f"{prefix}_{suf}"] = ir.get(f"{prefix}_{suf}", "")
+            if emp_fields == 4:
+                price_src = "農業部 API 實證"
+                real_ev_cnt += 1
+            elif emp_fields > 0:
+                price_src = f"部分實證 ({emp_fields}/4)"
+                real_ev_cnt += 1
+            rec["市場範圍"] = str(ir.get("市場範圍", "台北一"))
+            rec["基準期區間"] = str(ir.get("基準期區間", ""))
+        else:
+            rec["市場範圍"] = "—"
+            rec["基準期區間"] = "—"
+
+        rec["價格資料來源"] = price_src
+        rec["歷史3日雨量(mm)"] = rain_3d
+        rec["歷史最大陣風(km/h)"] = wind_max
+        enriched.append(rec)
+
+    price_label = f"菜價實證 {real_ev_cnt}/{len(HISTORICAL_EVENTS)} 事件" if real_ev_cnt > 0 else "菜價為內建參考基準"
+    return pd.DataFrame(enriched), f"{src_label} ｜ {price_label}"
 
 
 def predict_surge_by_similarity(target_rain, target_wind, events_df):
@@ -1425,6 +1498,473 @@ def generate_ai_advice_html(
         f"<b>4. 10 分鐘快手料理</b>：大火爆香蒜片後放入「{html.escape(str(veg_name))}」快炒 90 秒加少許鹽起鍋，鎖住鮮甜與口感。"
         f"</div>"
     )
+
+# ==========================================
+# 7B. 批發近 14 天趨勢折線圖 & AI 一週買菜籃＋避險菜單
+# ==========================================
+def to_roc_date(dt):
+    return f"{dt.year - 1911}.{dt.month:02d}.{dt.day:02d}"
+
+
+def parse_roc_date(roc_str):
+    parts = str(roc_str or "").strip().split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        return datetime(int(parts[0]) + 1911, int(parts[1]), int(parts[2])).strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=3600)
+def fetch_wholesale_14d_trend(days=14):
+    """優先讀取本地 CSV 快取；無快取則嘗試即時抓農業部 API；最後以明確標註的示範趨勢備援。"""
+    if os.path.exists(WHOLESALE_14D_CACHE_FILE):
+        try:
+            df = pd.read_csv(WHOLESALE_14D_CACHE_FILE)
+            if not df.empty and {"日期", "品名", "市場名稱", "平均價"}.issubset(df.columns):
+                df["平均價"] = pd.to_numeric(df["平均價"], errors="coerce")
+                if "交易量" in df.columns:
+                    df["交易量"] = pd.to_numeric(df["交易量"], errors="coerce").fillna(0.0)
+                else:
+                    df["交易量"] = 0.0
+                df = df.dropna(subset=["平均價"]).sort_values("日期")
+                if not df.empty:
+                    d_min, d_max = df["日期"].min(), df["日期"].max()
+                    return df, f"本地農業部快取（{d_min} ~ {d_max}）", True
+        except Exception:
+            pass
+
+    # 若無本地快取，嘗試即時向農業部抓近 days 天（預設僅抓台北一避免逾時）
+    end_dt = datetime.now()
+    start_dt = end_dt - timedelta(days=days - 1)
+    url = "https://data.moa.gov.tw/Service/OpenData/FromM/FarmTransData.aspx"
+    rows = []
+    try:
+        for offset in range(0, days, 4):
+            c_start = start_dt + timedelta(days=offset)
+            c_end = min(c_start + timedelta(days=3), end_dt)
+            res = requests.get(
+                url,
+                params={
+                    "StartDate": to_roc_date(c_start),
+                    "EndDate": to_roc_date(c_end),
+                    "MarketName": "台北一",
+                    "$top": 1000,
+                },
+                timeout=8,
+            )
+            res.raise_for_status()
+            data = res.json()
+            if not isinstance(data, list):
+                continue
+            for r in data:
+                crop = str(r.get("作物名稱") or "").strip()
+                if not crop or crop == "休市":
+                    continue
+                iso = parse_roc_date(r.get("交易日期"))
+                if not iso or iso < c_start.strftime("%Y-%m-%d") or iso > c_end.strftime("%Y-%m-%d"):
+                    continue
+                px = pd.to_numeric(r.get("平均價"), errors="coerce")
+                vol = pd.to_numeric(r.get("交易量"), errors="coerce")
+                if pd.isna(px) or pd.isna(vol) or px <= 0 or vol <= 0:
+                    continue
+                for spec in STAPLE_ITEMS:
+                    kws = [k for k in spec["ws_kw"].split("|") if k]
+                    if any(k in crop for k in kws):
+                        rows.append({
+                            "日期": iso,
+                            "交易日期": str(r.get("交易日期")),
+                            "品名": spec["report_name"],
+                            "作物類別": spec["category"],
+                            "市場名稱": str(r.get("市場名稱") or "台北一"),
+                            "px_vol": float(px) * float(vol),
+                            "交易量": float(vol),
+                        })
+                        break
+        if rows:
+            raw_df = pd.DataFrame(rows)
+            grp = (
+                raw_df.groupby(["日期", "交易日期", "品名", "作物類別", "市場名稱"], as_index=False)
+                .agg(px_vol=("px_vol", "sum"), 交易量=("交易量", "sum"))
+            )
+            grp["平均價"] = (grp["px_vol"] / grp["交易量"]).round(1)
+            out_df = grp.drop(columns=["px_vol"]).sort_values("日期")
+            return out_df, "農業部即時 API（台北一）", True
+    except Exception:
+        pass
+
+    # 最後備援：明確標示為「示範趨勢」，絕不偽裝成即時行情
+    demo_offsets = [1.00, 0.98, 1.03, 1.06, 1.04, 1.08, 1.05, 1.02, 0.99, 1.01, 1.04, 1.07, 1.05, 1.03]
+    demo_rows = []
+    for i in range(days):
+        d = (end_dt - timedelta(days=days - 1 - i)).strftime("%Y-%m-%d")
+        roc = to_roc_date(end_dt - timedelta(days=days - 1 - i))
+        f_idx = i % len(demo_offsets)
+        for j, spec in enumerate(STAPLE_ITEMS):
+            wave = demo_offsets[(f_idx + j) % len(demo_offsets)]
+            demo_rows.append({
+                "日期": d,
+                "交易日期": roc,
+                "品名": spec["report_name"],
+                "作物類別": spec["category"],
+                "市場名稱": "示範基準",
+                "平均價": round(spec["def_ws"] * wave, 1),
+                "交易量": 10000.0,
+            })
+    return pd.DataFrame(demo_rows), "系統示範趨勢（請先執行 get_moa_caches.py 取得真實歷史）", False
+
+
+def select_trend_market(trend_df, market_kw):
+    """優先匹配門市對應批發市場；找不到就明確退回台北一或全部均價。"""
+    if trend_df is None or trend_df.empty:
+        return pd.DataFrame(), "無資料"
+    sub = trend_df[trend_df["市場名稱"].astype(str).str.contains(str(market_kw), na=False)]
+    if not sub.empty:
+        mk_names = "、".join(sorted(sub["市場名稱"].astype(str).unique())[:2])
+        return sub, mk_names
+    tp = trend_df[trend_df["市場名稱"].astype(str).str.contains("台北一|台北", na=False)]
+    if not tp.empty:
+        return tp, f"台北市場（{market_kw} 無近 14 日資料）"
+    return trend_df, "全市場平均"
+
+
+def calc_trend_summary(sub_df, report_name):
+    """回傳某品項近 14 日統計字典。"""
+    if sub_df is None or sub_df.empty:
+        return None
+    s = sub_df[sub_df["品名"] == report_name].copy()
+    if s.empty:
+        return None
+    daily = s.groupby("日期", as_index=False)["平均價"].mean().sort_values("日期")
+    if daily.empty:
+        return None
+    first_p = float(daily["平均價"].iloc[0])
+    last_p = float(daily["平均價"].iloc[-1])
+    pct = round((last_p - first_p) / max(first_p, 0.1) * 100.0, 1)
+    return {
+        "first_p": round(first_p, 1),
+        "last_p": round(last_p, 1),
+        "min_p": round(float(daily["平均價"].min()), 1),
+        "max_p": round(float(daily["平均價"].max()), 1),
+        "pct": pct,
+        "days_n": len(daily),
+        "last_date": str(daily["日期"].iloc[-1]),
+    }
+
+
+def render_wholesale_trend_panel(store_row):
+    """近 14 天批發價格趨勢折線圖面板（Tab 1 下方）。"""
+    trend_df, trend_src, is_real_trend = fetch_wholesale_14d_trend(14)
+    market_kw = str(store_row.get("對應批發市場", "台北"))
+    mk_df, mk_label = select_trend_market(trend_df, market_kw)
+
+    with st.container(border=True):
+        st.markdown("#### 📈 近 14 天批發菜價趨勢折線圖")
+        src_badge = (
+            f"<span class='src-tag src-api'>{html.escape(trend_src)}</span>"
+            if is_real_trend
+            else f"<span class='src-tag src-demo'>{html.escape(trend_src)}</span>"
+        )
+        st.markdown(
+            f"對照市場：<b>{html.escape(mk_label)}</b> {src_badge}",
+            unsafe_allow_html=True,
+        )
+
+        all_names = [s["report_name"] for s in STAPLE_ITEMS]
+        default_pick = [n for n in ["甘藍 (高麗菜)", "青江菜", "空心菜 (蕹菜)"] if n in all_names]
+        picked = st.multiselect(
+            "選擇要比較的蔬菜（建議 2～4 樣最清晰）：",
+            options=all_names,
+            default=default_pick,
+            key="ws14_pick_items",
+        )
+        if not picked:
+            st.info("請至少選擇 1 樣蔬菜以繪製趨勢折線圖。")
+            return
+
+        plot_df = mk_df[mk_df["品名"].isin(picked)].copy()
+        if plot_df.empty:
+            st.warning("所選蔬菜在此市場近 14 天查無成交紀錄。")
+            return
+
+        pivot = plot_df.pivot_table(index="日期", columns="品名", values="平均價", aggfunc="mean").sort_index()
+        st.line_chart(pivot, height=300)
+
+        # 品項摘要指標卡（最多 4 張並排）
+        show_list = picked[:4]
+        cols = st.columns(len(show_list))
+        for col, name in zip(cols, show_list):
+            stat = calc_trend_summary(mk_df, name)
+            if stat:
+                col.metric(
+                    name,
+                    f"NT$ {stat['last_p']} /kg",
+                    delta=f"{stat['pct']:+.1f}%（近 {stat['days_n']} 日）",
+                    delta_color="inverse",
+                )
+                col.caption(f"區間 {stat['min_p']}～{stat['max_p']} 元")
+            else:
+                col.metric(name, "無資料")
+
+        with st.expander("📋 檢視近 14 天明細表", expanded=False):
+            show_cols = [c for c in ["日期", "品名", "作物類別", "市場名稱", "平均價", "交易量"] if c in plot_df.columns]
+            st.dataframe(plot_df[show_cols].sort_values(["日期", "品名"], ascending=[False, True]), width="stretch", hide_index=True)
+
+
+def build_weekly_basket_data(items, store_name, reports_df, budget, people, market_kw):
+    """彙整當前門市 12 項品項、4 類產地天氣風險與近 14 天批發趨勢。"""
+    categories = ["短期葉菜類", "高冷／包葉菜", "瓜果／水果類", "根莖／菇類（避險）"]
+    weather_by_cat = {cat: get_weather_context_for_category(cat) for cat in categories}
+
+    trend_df, _, is_real_trend = fetch_wholesale_14d_trend(14)
+    mk_df, _ = select_trend_market(trend_df, market_kw)
+
+    enriched = []
+    for it in items:
+        price_val, weight_kg, px_kg, ws_avg, ratio = calc_item_price_metrics(it, store_name, reports_df)
+        if price_val <= 0:
+            price_val = max(25, int(round(ws_avg * weight_kg * 2.4)))
+        spec = find_staple_spec(it["name"])
+        r_name = spec["report_name"] if spec else it["name"]
+        t_stat = calc_trend_summary(mk_df, r_name)
+        w_ctx = weather_by_cat.get(it["category"])
+        surge = w_ctx["surge_pct"] if w_ctx else 0.0
+        enriched.append({
+            "name": it["name"],
+            "report_name": r_name,
+            "category": it["category"],
+            "price": price_val,
+            "weight_kg": weight_kg,
+            "px_kg": px_kg,
+            "ws_avg": ws_avg,
+            "ratio": ratio,
+            "is_real": it.get("is_real", False),
+            "cert": it.get("cert", "一般生鮮"),
+            "origin": it.get("origin", ""),
+            "surge": surge,
+            "risk_badge": w_ctx["risk_badge"] if w_ctx else "⚪ 無預報",
+            "lag": w_ctx["lag"] if w_ctx else "",
+            "trend_pct": t_stat["pct"] if (t_stat and is_real_trend) else None,
+        })
+
+    # 規則式智慧選籃（依風雨風險動態決定葉菜與避險配比，嚴守預算）
+    high_risk_leafy = (weather_by_cat["短期葉菜類"] or {}).get("surge_pct", 0) >= 20
+    roots = sorted([x for x in enriched if x["category"] == "根莖／菇類（避險）"], key=lambda x: (not x["is_real"], x["ratio"]))
+    cabbages = sorted([x for x in enriched if x["category"] == "高冷／包葉菜"], key=lambda x: (not x["is_real"], x["ratio"]))
+    leafies = sorted([x for x in enriched if x["category"] == "短期葉菜類"], key=lambda x: (not x["is_real"], x["ratio"]))
+    fruits = sorted([x for x in enriched if x["category"] == "瓜果／水果類"], key=lambda x: (not x["is_real"], x["ratio"]))
+
+    if high_risk_leafy:
+        candidate_order = leafies[:1] + roots + cabbages + fruits + leafies[1:]
+    else:
+        candidate_order = leafies[:2] + cabbages[:2] + roots[:2] + fruits[:2] + leafies[2:] + cabbages[2:] + roots[2:] + fruits[2:]
+
+    basket = []
+    spent = 0
+    for c in candidate_order:
+        qty = 2 if (people >= 3 and c["category"] == "根莖／菇類（避險）" and spent + c["price"] * 2 <= budget) else 1
+        cost = c["price"] * qty
+        if spent + cost <= budget:
+            basket.append({**c, "qty": qty, "subtotal": cost})
+            spent += cost
+        if len(basket) >= min(9, 5 + people):
+            break
+
+    return enriched, weather_by_cat, basket, spent
+
+
+def generate_weekly_basket_html(api_key_input, store_name, market_kw, items, reports_df, budget, people, pref_text):
+    """生成「一週買菜籃＋避險菜單」（Gemini 2.5 Flash 優先，無金鑰走規則備援）。"""
+    enriched, weather_by_cat, basket, spent = build_weekly_basket_data(
+        items, store_name, reports_df, budget, people, market_kw
+    )
+    effective_key = (api_key_input or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+
+    weather_lines = []
+    for cat, w in weather_by_cat.items():
+        if w:
+            weather_lines.append(
+                f"- {cat}（產地：{w['area_short']}）：3日峰值雨量 {w['peak_3d']}mm / 陣風 {w['max_wind']}km/h，"
+                f"預估漲幅 {w['surge_pct']:+.1f}%（{w['risk_badge']}，遞延：{w['lag']}）"
+            )
+    item_lines = []
+    for x in enriched:
+        tag = "門市實報" if x["is_real"] else "推估參考"
+        t_txt = f"｜近14日{x['trend_pct']:+.1f}%" if x["trend_pct"] is not None else ""
+        item_lines.append(
+            f"- {x['name']}｜{x['category']}｜{x['price']}元({tag})｜批發{x['ws_avg']}元/kg({x['ratio']}倍){t_txt}｜{x['cert']}"
+        )
+
+    pref_line = pref_text.strip() if pref_text.strip() else "無特殊限制（一般家庭家常煮法）"
+    prompt = (
+        "你是台灣超市精打細算買菜與食安顧問，請用繁體中文條列回答（控制在 420 字內，語氣實用清晰）：\n"
+        f"門市：{store_name}｜每週買菜預算：NT$ {budget}｜人數：{people} 人｜飲食/烹飪偏好：{pref_line}\n\n"
+        "【4 大品類產地未來 7 天風雨漲價風險】\n" + "\n".join(weather_lines) + "\n\n"
+        "【門市可買蔬果與價格（括號內為實報或推估）】\n" + "\n".join(item_lines) + "\n\n"
+        "請輸出 4 個段落：\n"
+        "1. 本週風險避險策略（指出哪些品類先漲要提早煮、哪些根莖菇類最穩適合囤）\n"
+        "2. 建議買菜籃清單（只能從上述品項挑選，列出「品項 × 數量 = 小計」並確認總金額 <= NT$ " + str(budget) + "）\n"
+        "3. 一週避險家常菜單（Day 1～Day 5 或 Day 1～Day 7，依耐放度排順序：葉菜先煮 → 包葉/瓜果 → 根莖菇類壓軸）\n"
+        "4. 保存與食安提醒（結合政府認證與省錢技巧）"
+    )
+
+    err_banner = ""
+    if effective_key:
+        try:
+            api_url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"gemini-2.5-flash:generateContent?key={effective_key}"
+            )
+            res = requests.post(
+                api_url,
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=25,
+            )
+            res.raise_for_status()
+            data = res.json()
+            candidates = data.get("candidates") or []
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts") or []
+                ai_text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                if ai_text:
+                    safe_ai = html.escape(ai_text).replace("\n", "<br>")
+                    return (
+                        f"<div class='ai-box'><b>🧺 Gemini AI 一週買菜籃＋避險菜單</b>"
+                        f"<span class='src-tag src-real'>AI 生成</span>"
+                        f"<span class='cat-pill'>預算 NT$ {budget}・{people} 人</span><br><br>"
+                        f"{safe_ai}</div>"
+                    )
+            err_banner = "⚠️ Gemini 回傳內容為空，已切換為系統智慧避險菜單。"
+        except Exception as e:
+            safe_err = str(e).replace(effective_key, "***")
+            err_banner = f"⚠️ Gemini API 呼叫失敗（{html.escape(safe_err[:80])}），已切換為系統智慧避險菜單。"
+
+    # 規則式備援買菜籃＋避險菜單
+    high_risk_cats = [c for c, w in weather_by_cat.items() if w and w["surge_pct"] >= 20]
+    if high_risk_cats:
+        strat_txt = (
+            f"未來 7 天 <b>{'、'.join(html.escape(c) for c in high_risk_cats)}</b> 受風雨影響漲價風險偏高，"
+            "建議葉菜類少量先買先吃，主力改壓在耐放的<b>根莖／菇類</b>與包葉菜。"
+        )
+    else:
+        strat_txt = "近期各主要產地天氣相對平穩，可按均衡比例採買葉菜、包葉菜、瓜果與根莖菇類，並優先挑實報高 CP 值品項。"
+
+    rows_html = "".join(
+        f"<div class='basket-row'>"
+        f"<span>{html.escape(b['name'])} × {b['qty']} "
+        f"<span class='src-tag {'src-real' if b['is_real'] else 'src-demo'}'>{'實報' if b['is_real'] else '參考'}</span></span>"
+        f"<b>NT$ {b['subtotal']}</b>"
+        f"</div>"
+        for b in basket
+    )
+    remain = max(0, budget - spent)
+    names_leaf = [b["report_name"] for b in basket if b["category"] == "短期葉菜類"]
+    names_cab = [b["report_name"] for b in basket if b["category"] == "高冷／包葉菜"]
+    names_fru = [b["report_name"] for b in basket if b["category"] == "瓜果／水果類"]
+    names_root = [b["report_name"] for b in basket if b["category"] == "根莖／菇類（避險）"]
+
+    menu_lines = [
+        f"<b>Day 1～2（搶鮮先煮）</b>：蒜炒{' / '.join(names_leaf) if names_leaf else '當季時蔬'}＋清爽湯品",
+        f"<b>Day 3～4（耐放主力）</b>：清甜炒{' / '.join(names_cab) if names_cab else '高麗菜或花椰菜'}＋涼拌/拌炒{' / '.join(names_fru[:2]) if names_fru else '家常配菜'}",
+        f"<b>Day 5～7（避險壓軸）</b>：{'、'.join(names_root) if names_root else '紅蘿蔔洋蔥'}燉煮鍋或家常咖哩（耐放最省錢）",
+    ]
+    tip_html = (
+        f"<div style='color:#B45309;font-size:0.84rem;margin-bottom:8px;'>{err_banner}</div>"
+        if err_banner
+        else "<span style='color:#64748B;font-size:0.82rem;'>（左側填 Gemini Key 或設 GEMINI_API_KEY 可升級個人化生成式菜單）</span>"
+    )
+    return (
+        f"<div class='ai-box'>"
+        f"<b>🧺 系統智慧一週買菜籃＋避險菜單</b> {tip_html}<br><br>"
+        f"<b>1. 本週風險避險策略</b>：{strat_txt}<br>"
+        f"<b>2. 建議買菜籃清單</b>（預估合計 <b>NT$ {spent}</b> / 預算 NT$ {budget}，保留彈性 NT$ {remain}）"
+        f"{rows_html}<br>"
+        f"<b>3. 依耐放度排序的避險菜單</b>：<br>• " + "<br>• ".join(menu_lines) + "<br><br>"
+        f"<b>4. 保存與食安提醒</b>：偏好註記「{html.escape(pref_line)}」；葉菜買回擦乾包廚房紙巾冷藏可多放 2～3 天，傍晚可留意全聯惜食貼紙再壓低菜籃成本。"
+        f"</div>"
+    )
+
+
+def render_ai_advisor_panel(store_row, items, gemini_key):
+    """整合單品快評與一週買菜籃＋避險菜單的統一 AI 顧問面板。"""
+    st.markdown("#### 🤖 AI 買菜・食安與避險顧問")
+    mode = st.radio(
+        "選擇分析模式",
+        ["🥬 單一品項快評", "🧺 一週買菜籃＋避險菜單"],
+        horizontal=True,
+        key="ai_mode_radio",
+        label_visibility="collapsed",
+    )
+
+    if mode == "🥬 單一品項快評":
+        pick_i = st.selectbox(
+            "選擇要分析的門市品項：",
+            options=range(len(items)),
+            format_func=lambda i: f"{items[i]['name']}｜{items[i]['price_label']}",
+            key="tab1_ai_pick",
+        )
+        sel = items[pick_i]
+        price_val, weight_kg, px_kg, ws_avg, ratio = calc_item_price_metrics(
+            sel, store_row["門市名稱"], st.session_state.retail_reports
+        )
+        w_ctx = get_weather_context_for_category(sel["category"])
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("換算每公斤售價", f"NT$ {px_kg}")
+        m2.metric("鄰近批發均價", f"NT$ {ws_avg}")
+        m3.metric("零售／批發倍數", f"{ratio} 倍")
+        if w_ctx:
+            st.markdown(
+                f"<div class='ai-weather-pill'>🌦️ 產地天氣連動（{html.escape(w_ctx['area_short'])}）："
+                f"{html.escape(w_ctx['risk_badge'])}（預估 {w_ctx['surge_pct']:+.1f}%）</div>",
+                unsafe_allow_html=True,
+            )
+
+        if st.button("✨ 產生單品 AI 買菜與食安分析報告", type="primary", key="tab1_ai_btn", width="stretch"):
+            with st.spinner("正在結合菜價、認證與產地天氣生成分析..."):
+                st.session_state.last_single_ai_html = generate_ai_advice_html(
+                    gemini_key,
+                    store_row["門市名稱"],
+                    sel["name"],
+                    price_val,
+                    sel["is_real"],
+                    px_kg,
+                    ws_avg,
+                    ratio,
+                    sel["cert"],
+                    sel["origin"],
+                    sel["farm"],
+                    sel["trace_code"],
+                    sel["note"],
+                    w_ctx,
+                )
+        if st.session_state.get("last_single_ai_html"):
+            st.markdown(st.session_state.last_single_ai_html, unsafe_allow_html=True)
+    else:
+        bc1, bc2 = st.columns(2)
+        budget = bc1.number_input("本週買菜預算 (NT$)", min_value=200, max_value=5000, value=500, step=50, key="basket_budget")
+        people = bc2.selectbox("用餐人數", [1, 2, 3, 4], index=1, format_func=lambda n: f"{n} 人份", key="basket_people")
+        pref = st.text_input(
+            "飲食／烹飪偏好（選填）",
+            placeholder="例：不吃菇類、租屋只有電鍋、想多吃葉菜",
+            key="basket_pref",
+        )
+        st.caption("自動結合：此門市 12 項品項價格 ＋ 近 14 天批發趨勢 ＋ 4 大品類產地風雨預警")
+        if st.button("🧺 產生本週買菜籃＋避險菜單", type="primary", key="basket_gen_btn", width="stretch"):
+            with st.spinner("正在比對 4 大產地風險與 14 日菜價並規劃菜單..."):
+                st.session_state.last_basket_html = generate_weekly_basket_html(
+                    gemini_key,
+                    store_row["門市名稱"],
+                    store_row.get("對應批發市場", "台北"),
+                    items,
+                    st.session_state.retail_reports,
+                    int(budget),
+                    int(people),
+                    pref,
+                )
+        if st.session_state.get("last_basket_html"):
+            st.markdown(st.session_state.last_basket_html, unsafe_allow_html=True)
 
 
 # ==========================================
@@ -1756,136 +2296,9 @@ with tab1:
     # 整合雙欄操作區：左 = AI 買菜與食安顧問（原 Tab 3）｜右 = 官方查核快速通道（精簡版 Tab 2）
     # ==========================================
     col_ai, col_quick = st.columns([1.25, 1.0], gap="large")
-
     with col_ai:
         with st.container(border=True):
-            st.markdown("#### 🤖 AI 買菜與食安顧問（連動當前門市＋產地天氣）")
-            ai_mode = st.radio(
-                "分析對象來源",
-                ["目前門市品項", "全部門市實報紀錄"],
-                horizontal=True,
-                key="tab1_ai_mode",
-                label_visibility="collapsed",
-            )
-
-            ai_ready = False
-            ai_payload = {}
-            weather_ctx = None
-            ai_sig = None
-
-            if ai_mode == "目前門市品項":
-                pick_item_idx = st.selectbox(
-                    "選擇要交給 AI 分析的蔬果：",
-                    options=list(range(len(items))),
-                    format_func=lambda i: f"{items[i]['name']}｜{items[i]['price_label']}",
-                    key="tab1_ai_item_pick",
-                )
-                sel = items[pick_item_idx]
-                p_val, w_kg, px_kg, ws_avg, ratio = calc_item_price_metrics(sel, store_row["門市名稱"], reps_shared)
-                weather_ctx = get_weather_context_for_category(sel["category"])
-                ai_ready = True
-                ai_sig = ("store_item", str(store_row["門市ID"]), sel["name"], sel["price_label"], sel["trace_code"])
-                ai_payload = {
-                    "store_name": str(store_row["門市名稱"]),
-                    "veg_name": str(sel["name"]),
-                    "price_val": p_val,
-                    "is_real": bool(sel["is_real"]),
-                    "px_kg": px_kg,
-                    "ws_avg": ws_avg,
-                    "ratio": ratio,
-                    "cert": str(sel["cert"]),
-                    "origin": str(sel["origin"]),
-                    "farm": str(sel["farm"]),
-                    "trace_code": str(sel["trace_code"]),
-                    "note": str(sel["note"]),
-                    "weight_kg": w_kg,
-                }
-            else:
-                if reps_shared.empty:
-                    st.info("目前尚無門市實報紀錄，請先在上方右欄表單新增，或切換回「目前門市品項」。")
-                else:
-                    pick_rep_idx = st.selectbox(
-                        "選擇一筆門市實報紀錄：",
-                        options=reps_shared.index.tolist(),
-                        format_func=lambda i: f"🛒 {reps_shared.loc[i, '門市名稱']} — {reps_shared.loc[i, '蔬菜名稱']}（NT$ {reps_shared.loc[i, '全聯售價(元/包或顆)']}）",
-                        key="tab1_ai_rep_pick",
-                    )
-                    r = reps_shared.loc[pick_rep_idx]
-                    p_num = pd.to_numeric(r.get("全聯售價(元/包或顆)"), errors="coerce")
-                    w_num = pd.to_numeric(r.get("約略重量(公斤)"), errors="coerce")
-                    p_val = int(round(float(p_num))) if pd.notna(p_num) else 0
-                    w_kg = max(float(w_num), 0.05) if pd.notna(w_num) else 0.25
-                    px_kg = round(p_val / w_kg, 1)
-                    kw = str(r.get("對應批發關鍵字", ""))
-                    m_ws = wholesale_df[wholesale_df["作物名稱"].str.contains(kw, na=False, regex=False)]
-                    ws_avg = round(float(m_ws["平均價"].mean()), 1) if not m_ws.empty else 30.0
-                    ratio = round(px_kg / max(ws_avg, 1.0), 1)
-
-                    matched_spec = next((sp for sp in STAPLE_ITEMS if sp["report_kw"] == kw), None)
-                    cat_name = matched_spec["category"] if matched_spec else "短期葉菜類"
-                    weather_ctx = get_weather_context_for_category(cat_name)
-
-                    rep_origin = str(r.get("產地縣市", "")).strip() or "未填寫（依包裝為準）"
-                    rep_trace = str(r.get("包裝追溯碼", "")).strip() or "未填寫"
-                    ai_ready = True
-                    ai_sig = ("report", str(pick_rep_idx), str(r.get("更新時間", "")), str(r.get("蔬菜名稱", "")))
-                    ai_payload = {
-                        "store_name": str(r.get("門市名稱", "")),
-                        "veg_name": str(r.get("蔬菜名稱", "")),
-                        "price_val": p_val,
-                        "is_real": True,
-                        "px_kg": px_kg,
-                        "ws_avg": ws_avg,
-                        "ratio": ratio,
-                        "cert": str(r.get("標示認證", "未標示")),
-                        "origin": rep_origin,
-                        "farm": "門市實報",
-                        "trace_code": rep_trace,
-                        "note": str(r.get("回報備註", "")),
-                        "weight_kg": round(w_kg, 2),
-                    }
-
-            if ai_ready:
-                ak1, ak2, ak3 = st.columns(3)
-                ak1.metric(
-                    "換算零售單價",
-                    f"NT$ {ai_payload['px_kg']} / kg",
-                    delta=f"{'實報' if ai_payload['is_real'] else '參考'} NT$ {ai_payload['price_val']}（約 {ai_payload['weight_kg']}kg）",
-                )
-                ak2.metric("鄰近批發均價", f"NT$ {ai_payload['ws_avg']} / kg", delta="農業部交易行情")
-                ak3.metric("零售／批發倍數", f"{ai_payload['ratio']} x", delta=ai_payload["cert"])
-
-                if weather_ctx:
-                    st.markdown(
-                        f"<div class='ai-weather-pill'>🌦️ 產地天氣連動：{html.escape(weather_ctx['area_short'])} ｜ "
-                        f"{html.escape(weather_ctx['risk_badge'])}（預估 +{weather_ctx['surge_pct']}% ・ {html.escape(weather_ctx['lag'])}）</div>",
-                        unsafe_allow_html=True,
-                    )
-                st.write("")
-
-                if st.button("✨ 產生 AI 買菜與食安分析報告", type="primary", key="tab1_ai_btn", width="stretch"):
-                    with st.spinner("正在整合菜價、認證與產地天氣產生分析..."):
-                        report_html = generate_ai_advice_html(
-                            gemini_key,
-                            ai_payload["store_name"],
-                            ai_payload["veg_name"],
-                            ai_payload["price_val"],
-                            ai_payload["is_real"],
-                            ai_payload["px_kg"],
-                            ai_payload["ws_avg"],
-                            ai_payload["ratio"],
-                            ai_payload["cert"],
-                            ai_payload["origin"],
-                            ai_payload["farm"],
-                            ai_payload["trace_code"],
-                            ai_payload["note"],
-                            weather_ctx,
-                        )
-                        st.session_state["tab1_last_ai"] = {"sig": ai_sig, "html": report_html}
-
-                saved_ai = st.session_state.get("tab1_last_ai")
-                if saved_ai and saved_ai.get("sig") == ai_sig:
-                    st.markdown(saved_ai["html"], unsafe_allow_html=True)
+            render_ai_advisor_panel(store_row, items, gemini_key)
 
     with col_quick:
         with st.container(border=True):
@@ -2021,6 +2434,7 @@ with tab1:
                 st.caption("💡 多數政府網站不支援網址直帶追溯碼，建議輸入後用「一鍵複製＋直達按鈕」查詢最穩。")
 
     st.markdown("")
+    render_wholesale_trend_panel(store_row)
 
     # ==========================================
     # 底部摺疊區：完整政府認證資料庫與統計儀表板（原 Tab 2 下半部）
@@ -2304,11 +2718,50 @@ with tab2:
         st.dataframe(pred_df, width="stretch", hide_index=True)
 
     with st.container(border=True):
-        st.markdown("#### 🔎 比對依據：近幾年風雨最相似的 Top 3 歷史事件")
-        st.dataframe(
-            top3_events[["事件名稱", "start", "end", "歷史3日雨量(mm)", "歷史最大陣風(km/h)", "風雨相似度(%)", "leafy_surge", "fruit_surge"]].rename(
-                columns={"start": "起始日", "end": "結束日", "leafy_surge": "歷史葉菜漲幅(%)", "fruit_surge": "歷史水果漲幅(%)"}
-            ),
-            width="stretch",
-            hide_index=True
+            st.markdown("#### 🔎 比對依據：近幾年風雨最相似的 Top 3 歷史事件")
+            show_top3_cols = [
+                "事件名稱", "start", "end", "歷史3日雨量(mm)", "歷史最大陣風(km/h)",
+                "風雨相似度(%)", "leafy_surge", "cabbage_surge", "fruit_surge", "root_surge", "價格資料來源",
+            ]
+            valid_top3_cols = [c for c in show_top3_cols if c in top3_events.columns]
+            st.dataframe(
+                top3_events[valid_top3_cols].rename(
+                    columns={
+                        "start": "起始日",
+                        "end": "結束日",
+                        "leafy_surge": "葉菜漲幅(%)",
+                        "cabbage_surge": "包葉漲幅(%)",
+                        "fruit_surge": "水果漲幅(%)",
+                        "root_surge": "根莖菇(%)",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+    # 歷史颱風真實菜價實證專區
+    st.markdown("")
+    with st.container(border=True):
+        emp_cnt = int((hist_events_df["價格資料來源"] == "農業部 API 實證").sum()) if "價格資料來源" in hist_events_df.columns else 0
+        st.markdown("#### 🧪 歷史颱風／豪雨真實菜價實證（跨 API 驗證）")
+        if emp_cnt > 0:
+            st.success(f"目前已有 **{emp_cnt} / {len(hist_events_df)} 個歷史事件** 載入農業部真實批發價實證（基準期：災前 10 天加權均價；災後窗口：蔬菜 +1～+10 天、水果 +14～+30 天高點）。")
+        else:
+            st.info("目前尚未載入 `typhoon_price_impact_cache.csv`，暫時使用內建參考基準漲幅。執行 `get_moa_caches.py` 並上傳 CSV 即可切換為真實菜價實證。")
+
+        chart_df = hist_events_df.set_index("事件名稱")[["leafy_surge", "cabbage_surge", "fruit_surge", "root_surge"]].rename(
+            columns={
+                "leafy_surge": "短期葉菜類(%)",
+                "cabbage_surge": "高冷／包葉菜(%)",
+                "fruit_surge": "瓜果／水果類(%)",
+                "root_surge": "根莖／菇類(%)",
+            }
         )
+        st.bar_chart(chart_df, height=320)
+
+        with st.expander("📋 檢視各事件「災前基準均價 → 災後高點價」明細", expanded=False):
+            raw_emp = load_typhoon_price_impact()
+            if not raw_emp.empty:
+                st.dataframe(raw_emp, width="stretch", hide_index=True)
+            else:
+                st.caption("尚未偵測到 `typhoon_price_impact_cache.csv`，跑完離線腳本後此處會顯示基準價、高點價、峰值日期與有效天數。")
