@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import folium
 import pandas as pd
+import altair as alt
 import requests
 import streamlit as st
 from streamlit_folium import st_folium
@@ -29,234 +30,472 @@ WHOLESALE_14D_CACHE_FILE = os.path.join(BASE_DIR, "wholesale_14d_cache.csv")
 TYPHOON_IMPACT_CACHE_FILE = os.path.join(BASE_DIR, "typhoon_price_impact_cache.csv")
 
 # ==========================================
-# 🎨 全站客製化 CSS 美編（生鮮森林綠 × 全聯藍 × 現代卡片風）
+# 🎨 全站客製化 CSS 美編（生鮮森林綠 × 全聯藍 × 現代玻璃卡片風）
 # ==========================================
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap');
 
-html, body, [class*="css"] {
+/* 字型套用：避開 Streamlit Material Icon，防止箭頭圖示失效 */
+.stApp, .stApp p, .stApp label, .stApp button, .stApp input,
+.stApp select, .stApp textarea, .stApp h1, .stApp h2, .stApp h3,
+.stApp h4, .stApp h5, .stApp h6, .stApp li, .stApp td, .stApp th {
     font-family: 'Noto Sans TC', -apple-system, BlinkMacSystemFont, sans-serif;
 }
+span[data-testid="stIconMaterial"], .material-symbols-rounded {
+    font-family: 'Material Symbols Rounded' !important;
+}
 
-/* 主背景與頂部留白優化 */
+/* 主背景與頂部毛玻璃 Header（保留側欄展開鈕） */
 .stApp {
-    background: linear-gradient(180deg, #EEF6F0 0%, #F8FAF9 45%, #F4F7F6 100%);
+    background:
+        radial-gradient(circle at 8% 4%, rgba(16, 185, 129, 0.11) 0%, transparent 32%),
+        radial-gradient(circle at 92% 6%, rgba(0, 91, 172, 0.08) 0%, transparent 28%),
+        linear-gradient(180deg, #EDF5F0 0%, #F7FAF8 45%, #F2F6F4 100%);
     color: #1E293B;
 }
+header[data-testid="stHeader"] {
+    background: rgba(237, 245, 240, 0.72) !important;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid rgba(220, 232, 223, 0.7);
+}
 .block-container {
-    padding-top: 1.5rem !important;
-    padding-bottom: 3rem !important;
-    max-width: 1400px;
+    padding-top: 1.2rem !important;
+    padding-bottom: 2.5rem !important;
+    max-width: 1420px;
+}
+footer { visibility: hidden; height: 0; }
+
+/* 精緻捲動條 */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+    background: rgba(100, 116, 139, 0.28);
+    border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background: rgba(21, 128, 61, 0.45); }
+
+/* 統一所有 st.container(border=True) 為現代白卡 */
+div[data-testid="stVerticalBlockBorderWrapper"] {
+    background: rgba(255, 255, 255, 0.96);
+    border: 1px solid #DCE8DF !important;
+    border-radius: 18px !important;
+    box-shadow: 0 4px 18px rgba(15, 23, 42, 0.04);
+    transition: box-shadow 0.2s ease, border-color 0.2s ease;
 }
 
-/* 隱藏預設頁尾浮水印 */
-footer {visibility: hidden;}
+/* Expander 折疊區塊卡片化 */
+div[data-testid="stExpander"] {
+    background: #FFFFFF;
+    border: 1px solid #DCE8DF !important;
+    border-radius: 16px !important;
+    box-shadow: 0 3px 12px rgba(15, 23, 42, 0.03);
+    overflow: hidden;
+}
+div[data-testid="stExpander"] summary {
+    font-weight: 700 !important;
+    color: #0F172A !important;
+    padding: 12px 16px !important;
+}
+div[data-testid="stExpander"] summary:hover {
+    background: #F0FDF4;
+    color: #15803D !important;
+}
 
-/* 側邊欄美編 */
+/* 側邊欄 */
 section[data-testid="stSidebar"] {
-    background-color: #FFFFFF !important;
-    border-right: 1px solid #E2ECE5;
+    background: linear-gradient(180deg, #FFFFFF 0%, #F7FBF8 100%) !important;
+    border-right: 1px solid #DCE8DF;
+}
+.sidebar-brand {
+    background: linear-gradient(135deg, #065F46 0%, #15803D 65%, #005BAC 100%);
+    color: #FFFFFF;
+    border-radius: 16px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 6px 16px rgba(6, 95, 70, 0.16);
+}
+.sidebar-brand-title {
+    font-size: 1.08rem;
+    font-weight: 900;
+    margin: 0 0 3px 0;
+    letter-spacing: 0.3px;
+}
+.sidebar-brand-sub {
+    font-size: 0.78rem;
+    color: rgba(255, 255, 255, 0.85);
+    margin: 0;
+}
+.sidebar-source-card {
+    background: #FFFFFF;
+    border: 1px solid #E2ECE5;
+    border-radius: 12px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    font-size: 0.82rem;
+    color: #334155;
+    line-height: 1.5;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.025);
+}
+.sidebar-source-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 800;
+    color: #0F172A;
+    margin-bottom: 2px;
+}
+.status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    display: inline-block;
+    flex-shrink: 0;
+}
+.dot-ok { background: #16A34A; box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.16); }
+.dot-warn { background: #D97706; box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.16); }
+.sidebar-stat {
+    background: #F4F9F6;
+    border: 1px solid #DCE8DF;
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+    font-size: 0.83rem;
+    color: #334155;
+    line-height: 1.65;
 }
 section[data-testid="stSidebar"] .stButton button {
-    border-radius: 10px;
+    border-radius: 11px;
     border: 1px solid #CBD5E1;
-    background-color: #F8FAFC;
+    background-color: #FFFFFF;
     color: #0F172A;
-    font-weight: 600;
-    transition: all 0.2s ease;
+    font-weight: 700;
+    transition: all 0.18s ease;
 }
 section[data-testid="stSidebar"] .stButton button:hover {
     border-color: #15803D;
     color: #15803D;
     background-color: #F0FDF4;
+    transform: translateY(-1px);
 }
 
-/* Hero 頂部漸層橫幅 */
+/* Hero 頂部漸層橫幅（補上光暈裝飾並維持首屏緊湊） */
 .hero-banner {
-    background: linear-gradient(135deg, #065F46 0%, #15803D 48%, #005BAC 100%);
-    border-radius: 20px;
-    padding: 28px 34px;
+    background: linear-gradient(128deg, #064E3B 0%, #15803D 50%, #005BAC 100%);
+    border-radius: 22px;
+    padding: 24px 32px;
     color: #FFFFFF;
-    box-shadow: 0 12px 28px rgba(6, 95, 70, 0.16);
-    margin-bottom: 22px;
+    box-shadow: 0 14px 32px rgba(6, 95, 70, 0.18);
+    margin-bottom: 18px;
     position: relative;
     overflow: hidden;
 }
+.hero-banner::before {
+    content: "";
+    position: absolute;
+    width: 340px;
+    height: 340px;
+    right: -80px;
+    top: -150px;
+    border-radius: 999px;
+    background: radial-gradient(circle, rgba(255,255,255,0.18) 0%, transparent 68%);
+    pointer-events: none;
+}
+.hero-banner::after {
+    content: "";
+    position: absolute;
+    width: 240px;
+    height: 240px;
+    left: 28%;
+    bottom: -145px;
+    border-radius: 999px;
+    background: radial-gradient(circle, rgba(134,239,172,0.18) 0%, transparent 70%);
+    pointer-events: none;
+}
+.hero-inner { position: relative; z-index: 1; }
 .hero-title {
-    font-size: 2.05rem;
+    font-size: clamp(1.55rem, 2.2vw, 2.02rem);
     font-weight: 900;
-    letter-spacing: 0.5px;
-    margin: 0 0 8px 0;
+    letter-spacing: 0.4px;
+    margin: 0 0 6px 0;
     color: #FFFFFF;
+    line-height: 1.25;
 }
 .hero-sub {
-    font-size: 0.98rem;
+    font-size: 0.94rem;
     color: rgba(255, 255, 255, 0.9);
-    margin: 0 0 16px 0;
+    margin: 0 0 14px 0;
+    line-height: 1.55;
 }
-.hero-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-}
+.hero-badges { display: flex; flex-wrap: wrap; gap: 8px; }
 .hero-pill {
     background: rgba(255, 255, 255, 0.16);
-    backdrop-filter: blur(6px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     border: 1px solid rgba(255, 255, 255, 0.28);
     border-radius: 999px;
-    padding: 5px 14px;
-    font-size: 0.84rem;
+    padding: 5px 13px;
+    font-size: 0.82rem;
     font-weight: 600;
     color: #FFFFFF;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Tab 2 區塊頂部條 */
+.tab-section-banner {
+    background: linear-gradient(125deg, #0F172A 0%, #0369A1 58%, #0F766E 100%);
+    color: #FFFFFF;
+    border-radius: 18px;
+    padding: 18px 24px;
+    margin-bottom: 14px;
+    box-shadow: 0 10px 24px rgba(3, 105, 161, 0.14);
+}
+.tab-section-banner h3 {
+    margin: 0 0 4px 0 !important;
+    padding: 0 !important;
+    font-size: 1.28rem !important;
+    font-weight: 900 !important;
+    color: #FFFFFF !important;
+}
+.tab-section-banner p {
+    margin: 0 !important;
+    font-size: 0.88rem;
+    color: rgba(255, 255, 255, 0.86);
 }
 
 /* 膠囊式分頁標籤 (Tabs) */
 .stTabs [data-baseweb="tab-list"] {
-    gap: 10px;
+    gap: 8px;
     background-color: #FFFFFF;
-    padding: 8px;
+    padding: 7px;
     border-radius: 16px;
-    border: 1px solid #E2ECE5;
-    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
-    margin-bottom: 18px;
+    border: 1px solid #DCE8DF;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+    margin-bottom: 16px;
 }
 .stTabs [data-baseweb="tab"] {
     border-radius: 11px !important;
-    padding: 10px 18px !important;
+    padding: 9px 20px !important;
     font-weight: 700 !important;
-    font-size: 0.94rem !important;
+    font-size: 0.93rem !important;
     color: #475569 !important;
     border: none !important;
     background-color: transparent !important;
+    transition: all 0.18s ease;
+}
+.stTabs [data-baseweb="tab"]:hover {
+    background-color: #F0FDF4 !important;
+    color: #15803D !important;
 }
 .stTabs [aria-selected="true"] {
-    background: linear-gradient(135deg, #15803D, #0D9488) !important;
+    background: linear-gradient(135deg, #15803D 0%, #0D9488 100%) !important;
     color: #FFFFFF !important;
     box-shadow: 0 4px 12px rgba(21, 128, 61, 0.25);
 }
-.stTabs [data-baseweb="tab-highlight"] {
-    display: none;
+.stTabs [data-baseweb="tab-highlight"] { display: none; }
+
+/* 水平 Radio 膠囊化（模式切換、檢視切換、圖表維度切換） */
+div[role="radiogroup"][aria-orientation="horizontal"] {
+    gap: 6px;
+    flex-wrap: wrap;
+}
+div[role="radiogroup"][aria-orientation="horizontal"] label[data-baseweb="radio"] {
+    background: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    border-radius: 999px;
+    padding: 4px 12px;
+    margin: 0 !important;
+    transition: all 0.15s ease;
+}
+div[role="radiogroup"][aria-orientation="horizontal"] label[data-baseweb="radio"]:hover {
+    border-color: #86EFAC;
+    background: #F0FDF4;
+}
+div[role="radiogroup"][aria-orientation="horizontal"] label[data-baseweb="radio"]:has(input:checked) {
+    background: #DCFCE7;
+    border-color: #16A34A;
+    color: #166534;
 }
 
-/* 主按鈕美化 */
+/* 按鈕與輸入框統一圓角與互動感 */
+.stButton button[kind="primary"],
+a[data-testid="stLinkButton"] {
+    border-radius: 11px !important;
+    font-weight: 700 !important;
+    transition: transform 0.15s ease, box-shadow 0.15s ease !important;
+}
 .stButton button[kind="primary"] {
     background: linear-gradient(135deg, #15803D, #16A34A) !important;
     border: none !important;
-    border-radius: 10px !important;
-    font-weight: 700 !important;
     color: #FFFFFF !important;
-    box-shadow: 0 4px 10px rgba(21, 128, 61, 0.22);
+    box-shadow: 0 4px 12px rgba(21, 128, 61, 0.22);
+}
+.stButton button[kind="primary"]:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 16px rgba(21, 128, 61, 0.28);
 }
 .stButton button[kind="secondary"] {
-    border-radius: 10px !important;
+    border-radius: 11px !important;
     border: 1px solid #CBD5E1 !important;
     background-color: #FFFFFF !important;
     font-weight: 600 !important;
     color: #334155 !important;
+    transition: all 0.15s ease;
+}
+.stButton button[kind="secondary"]:hover {
+    border-color: #15803D !important;
+    color: #15803D !important;
+    background-color: #F0FDF4 !important;
+}
+div[data-baseweb="input"] > div,
+div[data-baseweb="select"] > div {
+    border-radius: 11px !important;
+}
+div[data-baseweb="input"] > div:focus-within {
+    border-color: #15803D !important;
+    box-shadow: 0 0 0 2px rgba(21, 128, 61, 0.15) !important;
 }
 
-/* KPI 數據卡 (st.metric) */
+/* Folium 地圖圓角卡片外框 */
+iframe[title*="streamlit_folium"] {
+    border-radius: 16px !important;
+    border: 1px solid #D4E4DA !important;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06) !important;
+    overflow: hidden;
+}
+
+/* KPI 數據卡（響應式字級避免長標籤換行擠爆） */
 div[data-testid="stMetric"] {
     background-color: #FFFFFF;
-    border: 1px solid #E2ECE5;
+    border: 1px solid #DCE8DF;
     border-left: 5px solid #15803D;
-    border-radius: 14px;
-    padding: 16px 20px;
+    border-radius: 15px;
+    padding: 14px 18px;
     box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+    height: 100%;
 }
 div[data-testid="stMetricLabel"] {
-    font-size: 0.88rem !important;
+    font-size: 0.84rem !important;
     font-weight: 700 !important;
     color: #64748B !important;
 }
 div[data-testid="stMetricValue"] {
-    font-size: 1.65rem !important;
+    font-size: clamp(1.18rem, 1.45vw, 1.52rem) !important;
     font-weight: 900 !important;
     color: #0F172A !important;
+    line-height: 1.3 !important;
+    font-variant-numeric: tabular-nums;
+}
+
+/* DataFrame 柔和邊框與警示框圓角 */
+div[data-testid="stDataFrame"] {
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid #E2ECE5;
+}
+div[data-testid="stAlert"] {
+    border-radius: 12px !important;
 }
 
 /* 門市標題卡片 */
 .store-header-card {
-    background: linear-gradient(135deg, #FFFFFF 0%, #F0F9FF 100%);
-    border: 1px solid #BAE6FD;
+    background: linear-gradient(135deg, #FFFFFF 0%, #EFF6FF 100%);
+    border: 1px solid #BFDBFE;
     border-left: 6px solid #005BAC;
     border-radius: 16px;
-    padding: 18px 20px;
-    margin-bottom: 14px;
-    box-shadow: 0 4px 14px rgba(0, 91, 172, 0.06);
+    padding: 16px 20px;
+    margin-bottom: 12px;
+    box-shadow: 0 4px 14px rgba(0, 91, 172, 0.07);
 }
 .store-title {
-    font-size: 1.32rem;
+    font-size: 1.28rem;
     font-weight: 900;
     color: #004A8F;
     margin: 0 0 6px 0;
 }
 .store-meta {
-    font-size: 0.9rem;
+    font-size: 0.88rem;
     color: #475569;
-    line-height: 1.6;
+    line-height: 1.7;
 }
 
-/* 生鮮商品單品資訊卡（取代原本擁擠的右側表格） */
+/* 生鮮商品單品卡（加上來源色條，一眼區分實報 / API / 範例） */
 .veggie-card {
     background: #FFFFFF;
     border: 1px solid #E2ECE5;
+    border-left: 4px solid #CBD5E1;
     border-radius: 14px;
-    padding: 14px 16px;
+    padding: 13px 15px;
     margin-bottom: 10px;
     box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
 }
 .veggie-card:hover {
     transform: translateY(-2px);
-    box-shadow: 0 6px 16px rgba(21, 128, 61, 0.10);
+    box-shadow: 0 8px 18px rgba(21, 128, 61, 0.10);
     border-color: #86EFAC;
 }
+.veggie-card.veggie-real { border-left: 4px solid #16A34A; }
+.veggie-card.veggie-api  { border-left: 4px solid #0284C7; }
+.veggie-card.veggie-demo { border-left: 4px solid #CBD5E1; }
 .veggie-top {
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 10px;
     margin-bottom: 8px;
 }
 .veggie-name {
-    font-size: 1.03rem;
+    font-size: 1.01rem;
     font-weight: 800;
     color: #0F172A;
+    line-height: 1.4;
+}
+.price-real, .price-est {
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 0.83rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
 }
 .price-real {
     background: #DCFCE7;
     color: #166534;
     border: 1px solid #86EFAC;
-    border-radius: 999px;
-    padding: 4px 12px;
-    font-size: 0.86rem;
     font-weight: 800;
-    white-space: nowrap;
 }
 .price-est {
     background: #EFF6FF;
     color: #1D4ED8;
     border: 1px solid #BFDBFE;
-    border-radius: 999px;
-    padding: 4px 12px;
-    font-size: 0.84rem;
     font-weight: 700;
-    white-space: nowrap;
 }
 .veggie-sub {
-    font-size: 0.86rem;
+    font-size: 0.84rem;
     color: #475569;
     line-height: 1.65;
 }
+.veggie-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 7px;
+    padding-top: 7px;
+    border-top: 1px dashed #E2ECE5;
+    font-size: 0.82rem;
+    color: #475569;
+}
 
-/* 政府認證彩色徽章 */
+/* 徽章與標籤 */
 .cert-badge {
     display: inline-block;
     border-radius: 6px;
     padding: 2px 8px;
-    font-size: 0.78rem;
+    font-size: 0.76rem;
     font-weight: 700;
     margin-right: 6px;
 }
@@ -264,18 +503,19 @@ div[data-testid="stMetricValue"] {
 .cert-org { background: #FEF3C7; color: #B45309; border: 1px solid #FCD34D; }
 .cert-cas { background: #DBEAFE; color: #1D4ED8; border: 1px solid #93C5FD; }
 .cert-gen { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
-/* 資料來源與作物分類小標籤 */
+
 .src-tag {
     display: inline-block;
     border-radius: 999px;
     padding: 2px 8px;
-    font-size: 0.74rem;
+    font-size: 0.72rem;
     font-weight: 700;
     margin-left: 6px;
 }
 .src-real { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
 .src-api  { background: #E0F2FE; color: #0369A1; border: 1px solid #7DD3FC; }
 .src-demo { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
+
 .cat-pill {
     display: inline-block;
     background: #F8FAFC;
@@ -283,24 +523,43 @@ div[data-testid="stMetricValue"] {
     border: 1px solid #E2E8F0;
     border-radius: 6px;
     padding: 1px 7px;
-    font-size: 0.74rem;
+    font-size: 0.72rem;
     font-weight: 600;
-    margin-left: 6px;
+    margin-left: 5px;
     vertical-align: middle;
 }
 
-/* 認證查詢大卡片 (Tab 2) */
+/* 認證查詢大卡片（已合併原本重複宣告的 .tap-card） */
 .tap-card {
     background: #FFFFFF;
-    border: 1px solid #E2ECE5;
+    border: 1px solid #DCE8DF;
     border-radius: 16px;
-    padding: 18px 22px;
-    margin-bottom: 12px;
+    padding: 16px 20px;
+    margin-bottom: 10px;
     box-shadow: 0 3px 12px rgba(15, 23, 42, 0.04);
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 16px;
+    flex-wrap: wrap;
+    gap: 14px;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.tap-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 8px 18px rgba(21, 128, 61, 0.09);
+    border-color: #86EFAC;
+}
+.tap-card-main { flex: 1 1 320px; min-width: 0; }
+.tap-card-title { font-size: 1.04rem; font-weight: 800; color: #0F172A; margin-bottom: 5px; line-height: 1.5; }
+.tap-card-row { font-size: 0.89rem; color: #334155; margin-bottom: 4px; line-height: 1.55; }
+.tap-card-foot { font-size: 0.82rem; color: #64748B; line-height: 1.55; }
+.tap-code {
+    background: #F1F5F9;
+    color: #0F172A;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 0.81rem;
+    border: 1px solid #E2E8F0;
 }
 .tap-status {
     background: #ECFDF5;
@@ -308,76 +567,23 @@ div[data-testid="stMetricValue"] {
     border: 1px solid #6EE7B7;
     padding: 6px 14px;
     border-radius: 999px;
-    font-size: 0.85rem;
+    font-size: 0.83rem;
     font-weight: 700;
     white-space: nowrap;
 }
-.tap-card {
-    flex-wrap: wrap;
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
-}
-.tap-card:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 6px 18px rgba(21, 128, 61, 0.10);
-    border-color: #86EFAC;
-}
-.tap-card-main {
-    flex: 1 1 320px;
-    min-width: 0;
-}
-.tap-card-title {
-    font-size: 1.08rem;
-    font-weight: 800;
-    color: #0F172A;
-    margin-bottom: 6px;
-    line-height: 1.5;
-}
-.tap-card-row {
-    font-size: 0.91rem;
-    color: #334155;
-    margin-bottom: 4px;
-    line-height: 1.55;
-}
-.tap-card-foot {
-    font-size: 0.83rem;
-    color: #64748B;
-    line-height: 1.55;
-}
-.tap-code {
-    background: #F1F5F9;
-    color: #0F172A;
-    padding: 2px 7px;
-    border-radius: 6px;
-    font-size: 0.82rem;
-    border: 1px solid #E2E8F0;
-}
-.tap-status-info {
-    background: #EFF6FF;
-    color: #1D4ED8;
-    border: 1px solid #BFDBFE;
-}
-.tap-status-warn {
-    background: #FEF3C7;
-    color: #B45309;
-    border: 1px solid #FCD34D;
-}
-.tap-status-exp {
-    background: #FEE2E2;
-    color: #B91C1C;
-    border: 1px solid #FCA5A5;
-}
-.tap-status-demo {
-    background: #F1F5F9;
-    color: #475569;
-    border: 1px solid #CBD5E1;
-}
+.tap-status-info { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; }
+.tap-status-warn { background: #FEF3C7; color: #B45309; border: 1px solid #FCD34D; }
+.tap-status-exp  { background: #FEE2E2; color: #B91C1C; border: 1px solid #FCA5A5; }
+.tap-status-demo { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
+
+/* 官方連結 / 導航 / 快速查核結果卡 */
 .tap-official-link {
     display: inline-block;
-    margin-left: 8px;
     color: #0369A1 !important;
     font-weight: 700;
     text-decoration: none;
     border-bottom: 1px dashed #7DD3FC;
+    white-space: nowrap;
 }
 .tap-official-link:hover {
     color: #0C4A6E !important;
@@ -388,38 +594,36 @@ div[data-testid="stMetricValue"] {
     border: 1px solid #86EFAC;
     border-left: 5px solid #15803D;
     border-radius: 12px;
-    padding: 12px 16px;
+    padding: 12px 15px;
     margin: 8px 0;
-    font-size: 0.9rem;
+    font-size: 0.88rem;
     color: #1E293B;
     line-height: 1.65;
 }
 .store-nav-link {
     display: inline-block;
     margin-left: 8px;
-    padding: 2px 9px;
+    padding: 2px 10px;
     border-radius: 999px;
     background: #EFF6FF;
     color: #0369A1 !important;
     border: 1px solid #BFDBFE;
-    font-size: 0.78rem;
+    font-size: 0.77rem;
     font-weight: 700;
     text-decoration: none;
+    transition: background 0.15s ease;
 }
-.store-nav-link:hover {
-    background: #DBEAFE;
-    color: #0C4A6E !important;
-}
+.store-nav-link:hover { background: #DBEAFE; color: #0C4A6E !important; }
 .ai-weather-pill {
     display: inline-block;
-    padding: 3px 10px;
+    padding: 4px 11px;
     border-radius: 999px;
     background: #F0FDF4;
     border: 1px solid #86EFAC;
     color: #166534;
     font-size: 0.8rem;
     font-weight: 700;
-    margin-top: 4px;
+    margin: 6px 0 8px 0;
 }
 .quick-hint-chip {
     display: inline-block;
@@ -427,7 +631,7 @@ div[data-testid="stMetricValue"] {
     border: 1px solid #CBD5E1;
     border-radius: 6px;
     padding: 1px 6px;
-    font-size: 0.78rem;
+    font-size: 0.77rem;
     color: #334155;
     font-family: monospace;
 }
@@ -435,41 +639,91 @@ div[data-testid="stMetricValue"] {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 6px 10px;
-    margin: 4px 0;
-    border-radius: 8px;
+    padding: 7px 11px;
+    margin: 5px 0;
+    border-radius: 9px;
     background: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    font-size: 0.88rem;
+    border: 1px solid #E2ECE5;
+    font-size: 0.87rem;
+    font-variant-numeric: tabular-nums;
 }
+.basket-row:hover { border-color: #86EFAC; background: #F8FDF9; }
 .trend-up { color: #B91C1C; font-weight: 700; }
 .trend-down { color: #15803D; font-weight: 700; }
 .trend-flat { color: #475569; font-weight: 700; }
 
-/* AI 顧問回覆盒 (Tab 3) */
+/* AI 顧問回覆盒 */
 .ai-box {
     background: linear-gradient(135deg, #FFFFFF 0%, #F0FDF4 100%);
     border: 1px solid #86EFAC;
     border-left: 6px solid #15803D;
     border-radius: 16px;
-    padding: 22px 26px;
+    padding: 20px 24px;
+    margin-top: 10px;
     box-shadow: 0 6px 20px rgba(21, 128, 61, 0.08);
     line-height: 1.8;
-    font-size: 0.98rem;
+    font-size: 0.94rem;
     color: #1E293B;
 }
 
-/* 側邊欄狀態小卡 */
-.sidebar-stat {
-    background: #F8FAF9;
-    border: 1px solid #E2ECE5;
-    border-radius: 12px;
-    padding: 12px 14px;
-    margin-bottom: 10px;
-    font-size: 0.85rem;
-    color: #334155;
-    line-height: 1.6;
+/* 行動裝置微調 */
+@media (max-width: 768px) {
+    .hero-banner { padding: 18px 20px; border-radius: 16px; }
+    .hero-sub { font-size: 0.86rem; }
+    .block-container { padding-left: 0.9rem !important; padding-right: 0.9rem !important; }
+    .tap-card { padding: 14px 15px; }
+    .ai-box { padding: 15px 17px; }
 }
+/* Tab 2 風險狀態視覺條 */
+.risk-strip {
+    border-radius: 14px;
+    padding: 14px 18px;
+    margin: 12px 0 4px 0;
+    border: 1px solid #CBD5E1;
+    background: #F8FAFC;
+}
+.risk-strip-high { background: #FEF2F2; border-color: #FCA5A5; color: #991B1B; }
+.risk-strip-mid  { background: #FFFBEB; border-color: #FCD34D; color: #92400E; }
+.risk-strip-low  { background: #F0FDF4; border-color: #86EFAC; color: #166534; }
+.risk-strip-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 0.92rem;
+    font-weight: 800;
+    margin-bottom: 8px;
+}
+.risk-track {
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.08);
+    overflow: hidden;
+}
+.risk-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.3s ease;
+}
+.risk-meta {
+    margin-top: 6px;
+    font-size: 0.82rem;
+    opacity: 0.9;
+}
+
+/* 全站頁尾 */
+.app-footer {
+    margin-top: 2.2rem;
+    padding: 16px 20px;
+    border-top: 1px solid #D1FAE5;
+    color: #64748B;
+    font-size: 0.82rem;
+    line-height: 1.7;
+    text-align: center;
+}
+.app-footer b { color: #334155; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -496,6 +750,7 @@ TW_COUNTIES = [
     ("台東縣", "台東", 22.7583, 121.1444),
     ("澎湖縣", "高雄", 23.5711, 119.5793),
     ("金門縣", "台北", 24.4493, 118.3767),
+    ("連江縣", "台北", 26.1505, 119.9499),
 ]
 
 
@@ -697,7 +952,6 @@ def evaluate_cert_status(raw_expiry, is_sample=False):
     return f"效期：{str(raw_expiry).strip()}", "info"
 
 
-# ⚠️ 請先在瀏覽器點開確認以下 5 個官方查驗網址皆可正常開啟（若改版可直接在此替換）
 OFFICIAL_PORTALS = {
     "產銷履歷 (TAP)": {
         "short": "產銷履歷網",
@@ -861,12 +1115,11 @@ SAMPLE_TRACE_CODES = {
 REGION_GROUPS = [
     ["台北市", "新北市", "基隆市", "桃園市", "新竹市", "新竹縣", "宜蘭縣"],
     ["苗栗縣", "台中市", "彰化縣", "南投縣", "雲林縣"],
-    ["嘉義市", "嘉義縣", "台南市", "高雄市", "屏東縣", "澎湖縣"],
+    ["嘉義市", "嘉義縣", "台南市", "高雄市", "屏東縣"],
     ["花蓮縣", "台東縣"],
     ["金門縣", "連江縣", "澎湖縣"],
 ]
 
-# 12 項常見全聯蔬果（每類 3 項，對齊 Tab 4 漲價預測分類）
 STAPLE_ITEMS = [
     # 短期葉菜類
     {"name": "🥗 有機青江菜 (250g/包)", "report_name": "青江菜", "category": "短期葉菜類",
@@ -1180,9 +1433,12 @@ def fetch_historical_weather_events(lat, lon):
     for ev in HISTORICAL_EVENTS:
         rain_3d, wind_max = ev["fallback_rain"], ev["fallback_wind"]
         if archive_df is not None:
-            sub = archive_df[(archive_df["date"] >= ev["start"]) & (archive_df["date"] <= ev["end"])]
+            sub = archive_df[
+                (archive_df["date"] >= ev["start"]) & (archive_df["date"] <= ev["end"])
+            ].sort_values("date")
             if not sub.empty and float(sub["wind"].max()) > 0:
-                rain_3d = round(float(sub["rain"].sum()), 1)
+                # 統一取區間內「最高連續 3 日滾動總雨量」，避免跨 4 天事件多算 1 天雨量
+                rain_3d = round(float(sub["rain"].rolling(3, min_periods=1).sum().max()), 1)
                 wind_max = round(float(sub["wind"].max()), 1)
 
         rec = dict(ev)
@@ -1265,21 +1521,41 @@ tap_df, tap_src = fetch_tap_certifications()
 # ==========================================
 # 6. 側邊欄與 Hero 頂部漸層橫幅
 # ==========================================
+def _source_dot_cls(src_text):
+    t = str(src_text)
+    if any(k in t for k in ("備援", "示範", "範例", "失敗")):
+        return "dot-warn"
+    return "dot-ok"
+
 with st.sidebar:
-    st.markdown("### 🥬 生鮮雷達控制台")
     st.markdown(
-        f"<div class='sidebar-stat'>"
-        f"<b>🏪 全台門市</b><br>{html.escape(stores_src)}<br><br>"
-        f"<b>📊 批發行情</b><br>{html.escape(wholesale_src)}<br><br>"
-        f"<b>🛡️ 政府認證</b><br>{html.escape(tap_src)}"
-        f"</div>",
-        unsafe_allow_html=True
+        """
+        <div class="sidebar-brand">
+            <div class="sidebar-brand-title">🥬 生鮮雷達控制台</div>
+            <div class="sidebar-brand-sub">全台門市 × 批發菜價 × 溯源氣象</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
+    for icon, label, val in [
+        ("🏪", "全台門市", stores_src),
+        ("📊", "批發行情", wholesale_src),
+        ("🛡️", "政府認證", tap_src),
+    ]:
+        st.markdown(
+            f"<div class='sidebar-source-card'>"
+            f"<div class='sidebar-source-head'><span class='status-dot {_source_dot_cls(val)}'></span>{icon} {label}</div>"
+            f"<div>{html.escape(str(val))}</div>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
     if st.button("🔄 重新抓取全台全聯座標", width="stretch"):
         fetch_all_pxmart_stores.clear()
         if os.path.exists(STORES_CACHE_FILE):
             os.remove(STORES_CACHE_FILE)
         st.rerun()
+
     st.markdown("---")
     gemini_key = st.text_input(
         "🔑 Gemini API Key（選填）",
@@ -1291,7 +1567,7 @@ with st.sidebar:
         "<div class='sidebar-stat'>"
         "<b>💡 快速導覽</b><br>"
         "1. 選縣市或搜尋地標，點擊地圖上的<b>藍色圓點</b><br>"
-        "2. 右側查看 12 項菜源與菜價，點連結直接官方覆核<br>"
+        "2. 右側看 12 項菜源與菜價，點連結直接官方覆核<br>"
         "3. 下方一站式<b>查追溯碼</b>並產生 <b>AI 買菜與食安建議</b>"
         "</div>",
         unsafe_allow_html=True,
@@ -1300,14 +1576,16 @@ with st.sidebar:
 # Hero Banner
 st.markdown(f"""
 <div class="hero-banner">
+  <div class="hero-inner">
     <div class="hero-title">🥬 全台全聯生鮮地圖・溯源與菜價雷達</div>
     <div class="hero-sub">結合全台灣門市地圖、農業部即時交易行情與產銷履歷 API，以及 Open-Meteo 產地豪雨颱風漲價預測</div>
     <div class="hero-badges">
-        <span class="hero-pill">🗺️ 已收錄 {len(stores_df)} 間全台全聯</span>
-        <span class="hero-pill">📊 農業部即時批發菜價</span>
-        <span class="hero-pill">🛡️ TAP 產銷履歷 / 有機 / CAS</span>
-        <span class="hero-pill">⛈️ 近 3 年風雨相似度預測</span>
+      <span class="hero-pill">🗺️ 已收錄 {len(stores_df)} 間全台全聯</span>
+      <span class="hero-pill">📊 農業部即時批發菜價</span>
+      <span class="hero-pill">🛡️ TAP 產銷履歷 / 有機 / CAS</span>
+      <span class="hero-pill">⛈️ 近 3 年風雨相似度預測</span>
     </div>
+  </div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1688,8 +1966,40 @@ def render_wholesale_trend_panel(store_row):
             st.warning("所選蔬菜在此市場近 14 天查無成交紀錄。")
             return
 
-        pivot = plot_df.pivot_table(index="日期", columns="品名", values="平均價", aggfunc="mean").sort_index()
-        st.line_chart(pivot, height=300)
+        daily_plot = (
+            plot_df.groupby(["日期", "品名"], as_index=False)["平均價"]
+            .mean()
+            .sort_values("日期")
+        )
+        daily_plot["短日期"] = daily_plot["日期"].astype(str).str.slice(5, 10).str.replace("-", "/")
+        trend_chart = (
+            alt.Chart(daily_plot)
+            .mark_line(point=alt.OverlayMarkDef(size=55), strokeWidth=2.6)
+            .encode(
+                x=alt.X("短日期:N", sort=None, axis=alt.Axis(labelAngle=0, title=None, grid=False)),
+                y=alt.Y(
+                    "平均價:Q",
+                    title="平均批發價 (NT$/kg)",
+                    scale=alt.Scale(zero=False),
+                    axis=alt.Axis(gridDash=[4, 4], gridColor="#E2ECE5"),
+                ),
+                color=alt.Color(
+                    "品名:N",
+                    scale=alt.Scale(range=["#15803D", "#0284C7", "#D97706", "#7C3AED", "#DC2626", "#0D9488"]),
+                    legend=alt.Legend(orient="top", title=None),
+                ),
+                tooltip=[
+                    "日期:N",
+                    "品名:N",
+                    alt.Tooltip("平均價:Q", format=".1f", title="均價 (元/kg)"),
+                ],
+            )
+            .properties(height=300)
+            .configure_view(strokeWidth=0)
+            .configure_axis(labelFont="Noto Sans TC", titleFont="Noto Sans TC", labelColor="#475569", titleColor="#475569")
+            .configure_legend(labelFont="Noto Sans TC")
+        )
+        st.altair_chart(trend_chart, width="stretch")
 
         # 品項摘要指標卡（最多 4 張並排）
         show_list = picked[:4]
@@ -1978,7 +2288,7 @@ tab1, tab2 = st.tabs([
 # ---------- TAB 1: Google Maps 風格全台全聯地圖 ----------
 with tab1:
     with st.container(border=True):
-        s1, s2, s3, s4 = st.columns([2.3, 1.2, 0.75, 0.75])
+        s1, s2, s3, s4 = st.columns([2.3, 1.2, 0.75, 0.75], vertical_alignment="center")
         addr_query = s1.text_input(
             "搜尋位置",
             placeholder="🔍 輸入地址、學校或地標（例：淡江大學、中壢火車站、台北信義區）...",
@@ -2186,7 +2496,7 @@ with tab1:
         """, unsafe_allow_html=True)
 
         # 分類篩選＋只看實報
-        fc1, fc2 = st.columns([1.4, 1])
+        fc1, fc2 = st.columns([1.4, 1], vertical_alignment="center")
         cat_opts = ["全部分類"] + list(dict.fromkeys(it["category"] for it in STAPLE_ITEMS))
         picked_cat = fc1.selectbox("分類篩選", cat_opts, key="tab1_cat_filter", label_visibility="collapsed")
         only_real = fc2.checkbox("只看門市實報", value=False, key="tab1_only_real")
@@ -2204,29 +2514,29 @@ with tab1:
                 st.info("目前篩選條件下尚無品項，可切換回「全部分類」或取消勾選「只看門市實報」。")
             for item in view_items:
                 price_cls = "price-real" if item["is_real"] else "price-est"
-                src_cls = {
-                    "real": "src-real",
-                    "api": "src-api",
-                    "demo": "src-demo",
-                }.get(item["source_type"], "src-demo")
+                src_cls = {"real": "src-real", "api": "src-api", "demo": "src-demo"}.get(item["source_type"], "src-demo")
+                card_accent = {"real": "veggie-real", "api": "veggie-api", "demo": "veggie-demo"}.get(item["source_type"], "veggie-demo")
                 portal = get_portal_for_cert(item["cert"])
                 st.markdown(f"""
-                <div class="veggie-card">
-                    <div class="veggie-top">
-                        <div class="veggie-name">
-                            {html.escape(item['name'])}
-                            <span class="cat-pill">{html.escape(item['category'])}</span>
-                        </div>
-                        <div class="{price_cls}">{html.escape(item['price_label'])}</div>
-                    </div>
-                    <div class="veggie-sub">
-                        {cert_badge_html(item['cert'])}<span style="color:#64748B;">追溯碼：{html.escape(str(item['trace_code']))}</span><span class="src-tag {src_cls}">{html.escape(item['source_label'])}</span><br>
-                        🚜 <b>菜的來源地</b>：{html.escape(str(item['origin']))}（{html.escape(str(item['farm']))}）<br>
-                        📊 <b>鄰近批發均價</b>：NT$ {item['ws_price']} / 公斤 ｜ 📝 {html.escape(item['note'])}
-                        <a class="tap-official-link" href="{html.escape(portal['url'], quote=True)}" target="_blank" rel="noopener noreferrer">↗ 前往{html.escape(portal['short'])}覆核</a>
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
+<div class="veggie-card {card_accent}">
+  <div class="veggie-top">
+    <div class="veggie-name">
+      {html.escape(item['name'])}
+      <span class="cat-pill">{html.escape(item['category'])}</span>
+    </div>
+    <div class="{price_cls}">{html.escape(item['price_label'])}</div>
+  </div>
+  <div class="veggie-sub">
+    {cert_badge_html(item['cert'])}<span style="color:#64748B;">追溯碼：{html.escape(str(item['trace_code']))}</span><span class="src-tag {src_cls}">{html.escape(item['source_label'])}</span><br>
+    🚜 <b>菜的來源地</b>：{html.escape(str(item['origin']))}（{html.escape(str(item['farm']))}）<br>
+    📊 <b>鄰近批發均價</b>：NT$ {item['ws_price']} / 公斤
+  </div>
+  <div class="veggie-foot">
+    <span>📝 {html.escape(item['note'])}</span>
+    <a class="tap-official-link" href="{html.escape(portal['url'], quote=True)}" target="_blank" rel="noopener noreferrer">↗ 前往{html.escape(portal['short'])}覆核</a>
+  </div>
+</div>
+""", unsafe_allow_html=True)
 
         with st.expander(f"➕ 回報「{store_row['門市名稱']}」今日實際架上菜價 / 包裝溯源"):
             with st.form("store_report_form"):
@@ -2440,7 +2750,7 @@ with tab1:
     # 底部摺疊區：完整政府認證資料庫與統計儀表板（原 Tab 2 下半部）
     # ==========================================
     with st.expander("📊 展開完整政府認證資料庫與統計儀表板（KPI / 篩選 / 圖表 / 匯出 CSV）", expanded=False):
-        h_col, r_col = st.columns([4.2, 1])
+        h_col, r_col = st.columns([4.2, 1], vertical_alignment="center")
         h_col.caption(f"資料來源狀態：{tap_src}")
         if r_col.button("🔄 重整認證資料", key="tab2_reload_btn", width="stretch"):
             fetch_tap_certifications.clear()
@@ -2492,7 +2802,7 @@ with tab1:
         if "tab2_search" not in st.session_state:
             st.session_state.tab2_search = ""
 
-        q_col, btn_col = st.columns([4.2, 1])
+        q_col, btn_col = st.columns([4.2, 1], vertical_alignment="center")
         search_q = q_col.text_input(
             "篩選認證資料庫",
             key="tab2_search",
@@ -2536,11 +2846,27 @@ with tab1:
         with ch1:
             st.markdown("##### 📊 主要產地縣市分布（Top 8）")
             if not filtered_tap.empty:
-                st.bar_chart(filtered_tap["產地縣市"].astype(str).value_counts().head(8), color="#15803D")
+                county_cnt = (
+                filtered_tap["產地縣市"].astype(str).value_counts().head(8)
+                .rename_axis("項目").reset_index(name="筆數")
+                )
+                c_chart = (
+                alt.Chart(county_cnt)
+                .mark_bar(color="#15803D", cornerRadiusEnd=5)
+                .encode(
+                    y=alt.Y("項目:N", sort="-x", axis=alt.Axis(title=None, labelLimit=140)),
+                    x=alt.X("筆數:Q", title="筆數", axis=alt.Axis(gridDash=[4, 4], gridColor="#E2ECE5")),
+                    tooltip=["項目:N", "筆數:Q"],
+                )
+                .properties(height=270)
+                .configure_view(strokeWidth=0)
+                .configure_axis(labelFont="Noto Sans TC", titleFont="Noto Sans TC", labelColor="#475569")
+                )
+                st.altair_chart(c_chart, width="stretch")
             else:
                 st.info("目前篩選條件無資料可繪圖。")
         with ch2:
-            ch_head, ch_mode = st.columns([1.3, 1])
+            ch_head, ch_mode = st.columns([1.3, 1], vertical_alignment="center")
             ch_head.markdown("##### 🏛️ 認證與機構分布")
             chart_dim = ch_mode.radio(
                 "統計維度",
@@ -2551,11 +2877,27 @@ with tab1:
             )
             if not filtered_tap.empty:
                 dim_col = "政府認證標章" if chart_dim == "認證標章" else chart_dim
-                st.bar_chart(filtered_tap[dim_col].astype(str).value_counts().head(8), color="#005BAC")
+                dim_cnt = (
+                    filtered_tap[dim_col].astype(str).value_counts().head(8)
+                    .rename_axis("項目").reset_index(name="筆數")
+                )
+                d_chart = (
+                    alt.Chart(dim_cnt)
+                    .mark_bar(color="#005BAC", cornerRadiusEnd=5)
+                    .encode(
+                        y=alt.Y("項目:N", sort="-x", axis=alt.Axis(title=None, labelLimit=180)),
+                        x=alt.X("筆數:Q", title="筆數", axis=alt.Axis(gridDash=[4, 4], gridColor="#E2ECE5")),
+                        tooltip=["項目:N", "筆數:Q"],
+                    )
+                    .properties(height=270)
+                    .configure_view(strokeWidth=0)
+                    .configure_axis(labelFont="Noto Sans TC", titleFont="Noto Sans TC", labelColor="#475569")
+                )
+                st.altair_chart(d_chart, width="stretch")
             else:
                 st.info("目前篩選條件無資料可繪圖。")
 
-        ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2.2, 1.4, 0.9, 1])
+        ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2.2, 1.4, 0.9, 1], vertical_alignment="center")
         total_filtered = len(filtered_tap)
         view_mode = ctrl2.radio(
             "檢視模式",
@@ -2672,9 +3014,17 @@ with tab1:
 
 # ---------- TAB 2: 天氣與漲價預測雷達（原 Tab 4） ----------
 with tab2:
-    st.markdown("### ⛈️ 產地天氣預報 × 近幾年相似風雨漲價預測")
+    st.markdown(
+        """
+        <div class="tab-section-banner">
+            <h3>⛈️ 產地天氣預報 × 近幾年相似風雨漲價預測</h3>
+            <p>整合 Open-Meteo 7 日預報與歷史颱風／豪雨事件權重比對，掌握菜價遞延波動與避險採買節奏</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     with st.container(border=True):
-        tc1, tc2 = st.columns([1.4, 1])
+        tc1, tc2 = st.columns([1.4, 1], vertical_alignment="center")
         area_name = tc1.selectbox("📍 選擇要監測的台灣農產主產地：", list(PRODUCTION_AREAS.keys()))
         sim_mode = tc2.toggle("🧪 開啟颱風／豪雨情境模擬模式（簡報 Demo 專用）", value=False)
     area_info = PRODUCTION_AREAS[area_name]
@@ -2684,80 +3034,224 @@ with tab2:
     real_peak_3d = round(float(forecast_df["日雨量(mm)"].rolling(3, min_periods=1).sum().max()), 1)
     real_max_wind = round(float(forecast_df["最大陣風(km/h)"].max()), 1)
 
+    max_hist_rain = float(hist_events_df["歷史3日雨量(mm)"].max())
+    max_hist_wind = float(hist_events_df["歷史最大陣風(km/h)"].max())
     if sim_mode:
         sc1, sc2 = st.columns(2)
-        target_rain = sc1.slider("模擬產地 3 日累積雨量 (mm)", 0.0, 300.0, 185.0, 5.0)
-        target_wind = sc2.slider("模擬產地最大陣風風速 (km/h)", 10.0, 120.0, 78.0, 2.0)
+        target_rain = sc1.slider("模擬產地 3 日累積雨量 (mm)", 0.0, 800.0, 185.0, 10.0)
+        target_wind = sc2.slider("模擬產地最大陣風風速 (km/h)", 10.0, 180.0, 78.0, 2.0)
+        over_limits = []
+        if target_rain > max_hist_rain:
+            over_limits.append(f"雨量 > {max_hist_rain:.1f} mm")
+        if target_wind > max_hist_wind:
+            over_limits.append(f"陣風 > {max_hist_wind:.1f} km/h")
+        if over_limits:
+            st.warning(
+                f"⚠️ 模擬條件已超過歷史事件最高紀錄（{'、'.join(over_limits)}）："
+                "相似度會隨距離拉開而下降，加權平均漲幅僅反映歷史事件範圍，實際極端災損可能更高。"
+            )
     else:
-        target_rain, target_wind = real_peak_3d, real_max_wind
+            target_rain, target_wind = real_peak_3d, real_max_wind
 
     st.caption(f"氣象資料來源：{fc_src} ｜ {hist_src}")
     top3_events, pred_df = predict_surge_by_similarity(target_rain, target_wind, hist_events_df)
     max_surge = pred_df["預估批發漲幅(%)"].max()
-    status = "🔴 高度漲價風險" if max_surge >= 25 else ("🟡 中度留意" if max_surge >= 12 else "🟢 菜價平穩")
+    status = "🔴 高度漲價風險" if max_surge >= 25 else ("🟡 中度留意" if max_surge >= 12 else "🟢 價格平穩")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("評估 3 日累積雨量", f"{target_rain} mm", delta="模擬情境" if sim_mode else "即時預報")
     m2.metric("評估最大陣風", f"{target_wind} km/h")
     m3.metric("整體菜價預警", status)
     m4.metric("最相似歷史事件", f"{top3_events.iloc[0]['風雨相似度(%)']}%", delta=top3_events.iloc[0]["事件名稱"])
+    if max_surge >= 25:
+        strip_cls, fill_color = "risk-strip-high", "#DC2626"
+        strip_tip = "高漲價風險：建議葉菜少量先買先吃，改以根莖／菇類作為避險主力。"
+    elif max_surge >= 12:
+        strip_cls, fill_color = "risk-strip-mid", "#D97706"
+        strip_tip = "中度波動留意：雨後 2～7 天可能小幅上漲，可趁目前價格平穩分批採買。"
+    else:
+        strip_cls, fill_color = "risk-strip-low", "#16A34A"
+        strip_tip = "短期菜價平穩：按家庭日常需求採買即可，並優先留意門市實報與惜食優惠。"
+
+    bar_pct = max(4, min(100, int(round(max(0.0, float(max_surge)) * 2))))
+    top_ev_name = html.escape(str(top3_events.iloc[0]["事件名稱"]))
+    top_ev_sim = top3_events.iloc[0]["風雨相似度(%)"]
+    area_short = html.escape(str(area_name).split("（")[0])
+    mode_label = "模擬情境" if sim_mode else "未來 7 天預報"
+
+    st.markdown(
+        f"<div class='risk-strip {strip_cls}'>"
+        f"<div class='risk-strip-head'>"
+        f"<span>{status}｜{area_short}（{mode_label}）</span>"
+        f"<span>最高預估漲幅 {max_surge:+.1f}%</span>"
+        f"</div>"
+        f"<div class='risk-track'><div class='risk-fill' style='width:{bar_pct}%; background:{fill_color};'></div></div>"
+        f"<div class='risk-meta'>{strip_tip}（最相似：{top_ev_name}，相似度 {top_ev_sim}%）</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
     st.markdown("")
+
 
     c1, c2 = st.columns([1, 1.2], gap="large")
     with c1:
         with st.container(border=True):
             st.markdown("#### 🌧️ 產地未來 7 天氣象預報")
-            st.bar_chart(forecast_df.set_index("日期")[["日雨量(mm)", "最大陣風(km/h)"]], color=["#0284C7", "#10B981"])
+            fc_plot = forecast_df.copy()
+            # 轉成 MM/DD 並維持 sort=None，跨年時日期順序也不會亂掉
+            fc_plot["短日期"] = fc_plot["日期"].astype(str).str.slice(5, 10).str.replace("-", "/")
+            fc_long = fc_plot.melt(
+                id_vars=["日期", "短日期"],
+                value_vars=["日雨量(mm)", "最大陣風(km/h)"],
+                var_name="指標",
+                value_name="數值",
+            )
+            fc_chart = (
+                alt.Chart(fc_long)
+                .mark_bar(cornerRadiusEnd=3)
+                .encode(
+                    x=alt.X("短日期:N", sort=None, axis=alt.Axis(labelAngle=0, title=None)),
+                    xOffset=alt.XOffset("指標:N"),
+                    y=alt.Y("數值:Q", title=None),
+                    color=alt.Color(
+                        "指標:N",
+                        scale=alt.Scale(
+                            domain=["日雨量(mm)", "最大陣風(km/h)"],
+                            range=["#0284C7", "#10B981"],
+                        ),
+                        legend=alt.Legend(orient="top", title=None),
+                    ),
+                    tooltip=["日期:N", "指標:N", alt.Tooltip("數值:Q", format=".1f")],
+                )
+                .properties(height=280)
+                .configure_view(strokeWidth=0)
+                .configure_axis(labelFont="Noto Sans TC", titleFont="Noto Sans TC", labelColor="#475569", gridDash=[4, 4], gridColor="#E2ECE5")
+                .configure_legend(labelFont="Noto Sans TC")
+            )
+            st.altair_chart(fc_chart, width="stretch")
+
     with c2:
         with st.container(border=True):
             st.markdown("#### 📈 各類蔬果預估批發漲幅 (%)")
-            st.bar_chart(pred_df.set_index("作物類別")[["預估批發漲幅(%)"]], color="#15803D")
+            pred_plot = pred_df.copy()
+        pred_plot["漲幅標籤"] = pred_plot["預估批發漲幅(%)"].apply(lambda v: f"{float(v):+.1f}%")
 
+        pred_bars = (
+            alt.Chart(pred_plot)
+            .mark_bar(cornerRadiusEnd=4)
+            .encode(
+                y=alt.Y("作物類別:N", sort=None, axis=alt.Axis(title=None, labelLimit=180)),
+                x=alt.X(
+                    "預估批發漲幅(%):Q",
+                    title="預估批發漲幅 (%)",
+                    axis=alt.Axis(gridDash=[4, 4], gridColor="#E2ECE5"),
+                ),
+                color=alt.Color(
+                    "風險燈號:N",
+                    scale=alt.Scale(
+                        domain=["🔴 高漲價風險", "🟡 中度留意", "🟢 價格平穩"],
+                        range=["#DC2626", "#D97706", "#15803D"],
+                ),
+                    legend=alt.Legend(orient="top", title=None),
+             ),
+                tooltip=[
+                    "作物類別:N",
+                    "代表品項:N",
+                    alt.Tooltip("預估批發漲幅(%):Q", format=".1f"),
+                    "風險燈號:N",
+                    "遞延時間:N",
+                ],
+            )
+        )
+        pred_labels = (
+            alt.Chart(pred_plot)
+            .mark_text(align="left", baseline="middle", dx=6, fontSize=12, fontWeight="bold", color="#1E293B")
+            .encode(
+                y=alt.Y("作物類別:N", sort=None),
+                x=alt.X("預估批發漲幅(%):Q"),
+                text="漲幅標籤:N",
+            )
+        )
+        pred_chart = (
+            (pred_bars + pred_labels)
+            .properties(height=280)
+            .configure_view(strokeWidth=0)
+            .configure_axis(labelFont="Noto Sans TC", titleFont="Noto Sans TC", labelColor="#475569")
+            .configure_legend(labelFont="Noto Sans TC")
+            )
+        st.altair_chart(pred_chart, width="stretch")
+
+    # 兩張明細表拉到雙欄下方改全寬，欄位文字保持橫排不擠壓
+    st.markdown("")
     with st.container(border=True):
         st.markdown("#### 🥬 漲價風險與遞延效應預測明細")
         st.dataframe(pred_df, width="stretch", hide_index=True)
 
     with st.container(border=True):
-            st.markdown("#### 🔎 比對依據：近幾年風雨最相似的 Top 3 歷史事件")
-            show_top3_cols = [
-                "事件名稱", "start", "end", "歷史3日雨量(mm)", "歷史最大陣風(km/h)",
-                "風雨相似度(%)", "leafy_surge", "cabbage_surge", "fruit_surge", "root_surge", "價格資料來源",
-            ]
-            valid_top3_cols = [c for c in show_top3_cols if c in top3_events.columns]
-            st.dataframe(
-                top3_events[valid_top3_cols].rename(
-                    columns={
-                        "start": "起始日",
-                        "end": "結束日",
-                        "leafy_surge": "葉菜漲幅(%)",
-                        "cabbage_surge": "包葉漲幅(%)",
-                        "fruit_surge": "水果漲幅(%)",
-                        "root_surge": "根莖菇(%)",
-                    }
-                ),
-                width="stretch",
-                hide_index=True,
-            )
+        st.markdown("#### 🔎 比對依據：近幾年風雨最相似的 Top 3 歷史事件")
+        show_top3_cols = [
+            "事件名稱", "start", "end", "歷史3日雨量(mm)", "歷史最大陣風(km/h)",
+            "風雨相似度(%)", "leafy_surge", "cabbage_surge", "fruit_surge", "root_surge", "價格資料來源",
+        ]
+        valid_top3_cols = [c for c in show_top3_cols if c in top3_events.columns]
+        st.dataframe(
+            top3_events[valid_top3_cols].rename(
+                columns={
+                    "start": "起始日",
+                    "end": "結束日",
+                    "leafy_surge": "葉菜漲幅(%)",
+                    "cabbage_surge": "包葉漲幅(%)",
+                    "fruit_surge": "水果漲幅(%)",
+                    "root_surge": "根莖菇(%)",
+                }
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+        st.caption("註：若事件起訖區間超過 3 天（如 2026 南台灣豪雨），「歷史3日雨量(mm)」統一取該區間內最高連續 3 日滾動總雨量，與預報口徑一致。")
 
     # 歷史颱風真實菜價實證專區
     st.markdown("")
     with st.container(border=True):
-        emp_cnt = int((hist_events_df["價格資料來源"] == "農業部 API 實證").sum()) if "價格資料來源" in hist_events_df.columns else 0
+        emp_cnt = int(hist_events_df["價格資料來源"].astype(str).str.contains("實證", na=False).sum()) if "價格資料來源" in hist_events_df.columns else 0
         st.markdown("#### 🧪 歷史颱風／豪雨真實菜價實證（跨 API 驗證）")
         if emp_cnt > 0:
             st.success(f"目前已有 **{emp_cnt} / {len(hist_events_df)} 個歷史事件** 載入農業部真實批發價實證（基準期：災前 10 天加權均價；災後窗口：蔬菜 +1～+10 天、水果 +14～+30 天高點）。")
         else:
             st.info("目前尚未載入 `typhoon_price_impact_cache.csv`，暫時使用內建參考基準漲幅。執行 `get_moa_caches.py` 並上傳 CSV 即可切換為真實菜價實證。")
 
-        chart_df = hist_events_df.set_index("事件名稱")[["leafy_surge", "cabbage_surge", "fruit_surge", "root_surge"]].rename(
-            columns={
-                "leafy_surge": "短期葉菜類(%)",
-                "cabbage_surge": "高冷／包葉菜(%)",
-                "fruit_surge": "瓜果／水果類(%)",
-                "root_surge": "根莖／菇類(%)",
-            }
+        hist_long = (
+            hist_events_df[["事件名稱", "leafy_surge", "cabbage_surge", "fruit_surge", "root_surge"]]
+            .rename(
+                columns={
+                    "leafy_surge": "短期葉菜類(%)",
+                    "cabbage_surge": "高冷／包葉菜(%)",
+                    "fruit_surge": "瓜果／水果類(%)",
+                    "root_surge": "根莖／菇類(%)",
+                }
+            )
+            .melt(id_vars="事件名稱", var_name="作物類別", value_name="漲幅(%)")
         )
-        st.bar_chart(chart_df, height=320)
+        hist_chart = (
+            alt.Chart(hist_long)
+            .mark_bar(cornerRadiusEnd=2)
+            .encode(
+                y=alt.Y("事件名稱:N", sort=None, axis=alt.Axis(title=None, labelLimit=240)),
+                yOffset=alt.YOffset("作物類別:N"),
+                x=alt.X("漲幅(%):Q", title="批發漲幅 (%)"),
+                color=alt.Color(
+                    "作物類別:N",
+                    scale=alt.Scale(range=["#16A34A", "#0284C7", "#F59E0B", "#64748B"]),
+                    legend=alt.Legend(orient="top", title=None),
+                ),
+                tooltip=["事件名稱:N", "作物類別:N", alt.Tooltip("漲幅(%):Q", format=".1f")],
+            )
+            .properties(height=max(380, len(hist_events_df) * 65))
+            .configure_view(strokeWidth=0)
+            .configure_axis(labelFont="Noto Sans TC", titleFont="Noto Sans TC", labelColor="#475569", gridDash=[4, 4], gridColor="#E2ECE5")
+            .configure_legend(labelFont="Noto Sans TC")
+        )
+        st.altair_chart(hist_chart, width="stretch")
 
         with st.expander("📋 檢視各事件「災前基準均價 → 災後高點價」明細", expanded=False):
             raw_emp = load_typhoon_price_impact()
@@ -2765,3 +3259,14 @@ with tab2:
                 st.dataframe(raw_emp, width="stretch", hide_index=True)
             else:
                 st.caption("尚未偵測到 `typhoon_price_impact_cache.csv`，跑完離線腳本後此處會顯示基準價、高點價、峰值日期與有效天數。")
+# ==========================================
+# 全站頁尾
+# ==========================================
+st.markdown(
+    "<div class='app-footer'>"
+    "<b>🥬 全台全聯生鮮地圖・溯源與菜價雷達</b><br>"
+    "資料來源：農業部開放資料（即時批發行情 / 產銷履歷 API）、Open-Meteo 氣象預報與歷史 Archive API、全聯門市公開快取與社群門市實報 CSV<br>"
+    "※ 系統顯示之參考售價、區域配對產地與風雨漲幅預估僅供採買參考，實際售價與產品批次請以全聯門市架上標示及各政府官方平台公告為準。"
+    "</div>",
+    unsafe_allow_html=True,
+)
