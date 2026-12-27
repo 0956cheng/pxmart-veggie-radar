@@ -392,6 +392,43 @@ div[data-testid="stMetricValue"] {
     color: #1E293B;
     line-height: 1.65;
 }
+.store-nav-link {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: #EFF6FF;
+    color: #0369A1 !important;
+    border: 1px solid #BFDBFE;
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-decoration: none;
+}
+.store-nav-link:hover {
+    background: #DBEAFE;
+    color: #0C4A6E !important;
+}
+.ai-weather-pill {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: #F0FDF4;
+    border: 1px solid #86EFAC;
+    color: #166534;
+    font-size: 0.8rem;
+    font-weight: 700;
+    margin-top: 4px;
+}
+.quick-hint-chip {
+    display: inline-block;
+    background: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-size: 0.78rem;
+    color: #334155;
+    font-family: monospace;
+}
 
 /* AI 顧問回覆盒 (Tab 3) */
 .ai-box {
@@ -1171,15 +1208,20 @@ with st.sidebar:
             os.remove(STORES_CACHE_FILE)
         st.rerun()
     st.markdown("---")
-    gemini_key = st.text_input("🔑 Gemini API Key（選填）", type="password", placeholder="貼上金鑰啟用 AI 即時分析")
+    gemini_key = st.text_input(
+        "🔑 Gemini API Key（選填）",
+        type="password",
+        placeholder="貼上金鑰啟用 AI 即時分析",
+        help="也可在 Render 的 Environment Variables 設定 GEMINI_API_KEY，訪客免填也能使用。",
+    )
     st.markdown(
         "<div class='sidebar-stat'>"
         "<b>💡 快速導覽</b><br>"
-        "1. 先選縣市或搜尋地址定位<br>"
-        "2. 點擊地圖上的<b>藍色圓點</b><br>"
-        "3. 右側立即顯示菜源、菜價與認證"
+        "1. 選縣市或搜尋地標，點擊地圖上的<b>藍色圓點</b><br>"
+        "2. 右側查看 12 項菜源與菜價，點連結直接官方覆核<br>"
+        "3. 下方一站式<b>查追溯碼</b>並產生 <b>AI 買菜與食安建議</b>"
         "</div>",
-        unsafe_allow_html=True
+        unsafe_allow_html=True,
     )
 
 # Hero Banner
@@ -1197,13 +1239,200 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 # ==========================================
-# 7. 四大核心分頁
+# 7. 整合輔助函式（價格換算 / 天氣風險連動 / Gemini 呼叫）
 # ==========================================
-tab1, tab2, tab3, tab4 = st.tabs([
-    "🗺️ 全台全聯互動地圖",
-    "🛡️ 菜源與政府認證查詢",
-    "🤖 AI 買菜與食安顧問",
-    "⛈️ 天氣與漲價預測雷達"
+def parse_price_int(price_label):
+    head = str(price_label).split("・")[0]
+    digits = "".join(ch for ch in head if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def find_staple_spec(item_name):
+    for spec in STAPLE_ITEMS:
+        if spec["name"] == item_name:
+            return spec
+    return None
+
+
+def calc_item_price_metrics(item, store_name, reports_df):
+    spec = find_staple_spec(item["name"])
+    weight_kg = float(spec["weight_kg"]) if spec else 0.25
+    price_val = parse_price_int(item["price_label"])
+
+    if item.get("is_real") and reports_df is not None and not reports_df.empty and spec:
+        s_rep = reports_df[reports_df["門市名稱"].astype(str) == str(store_name)]
+        mask = (
+            (s_rep["對應批發關鍵字"].astype(str) == spec["report_kw"])
+            | s_rep["蔬菜名稱"].astype(str).str.contains(spec["match_name_kw"], case=False, na=False)
+        )
+        matched = s_rep[mask]
+        if not matched.empty:
+            r0 = matched.iloc[0]
+            p_num = pd.to_numeric(r0.get("全聯售價(元/包或顆)"), errors="coerce")
+            w_num = pd.to_numeric(r0.get("約略重量(公斤)"), errors="coerce")
+            if pd.notna(p_num) and p_num > 0:
+                price_val = int(round(float(p_num)))
+            if pd.notna(w_num) and w_num > 0:
+                weight_kg = float(w_num)
+
+    ws_avg = round(float(item.get("ws_price", 30.0) or 30.0), 1)
+    px_kg = round(price_val / max(weight_kg, 0.05), 1)
+    ratio = round(px_kg / max(ws_avg, 1.0), 1)
+    return price_val, round(weight_kg, 2), px_kg, ws_avg, ratio
+
+
+def get_weather_context_for_category(category):
+    """依蔬果分類對應主產地，讀取快取的未來 7 天氣象預報與漲價風險。"""
+    try:
+        area_keys = list(PRODUCTION_AREAS.keys())
+        if category == "瓜果／水果類":
+            area_key = next((k for k in area_keys if "屏東" in k), area_keys[0])
+        else:
+            area_key = next((k for k in area_keys if "雲林" in k), area_keys[0])
+
+        area_info = PRODUCTION_AREAS[area_key]
+        fc_df, _ = fetch_area_forecast(area_info["lat"], area_info["lon"])
+        hist_df, _ = fetch_historical_weather_events(area_info["lat"], area_info["lon"])
+        peak_3d = round(float(fc_df["日雨量(mm)"].rolling(3, min_periods=1).sum().max()), 1)
+        max_wind = round(float(fc_df["最大陣風(km/h)"].max()), 1)
+        top3, pred_df = predict_surge_by_similarity(peak_3d, max_wind, hist_df)
+
+        row_df = pred_df[pred_df["作物類別"] == category]
+        if row_df.empty:
+            row_df = pred_df.iloc[[0]]
+        rr = row_df.iloc[0]
+        return {
+            "area_short": area_key.split("（")[0],
+            "surge_pct": float(rr["預估批發漲幅(%)"]),
+            "risk_badge": str(rr["風險燈號"]),
+            "lag": str(rr["遞延時間"]),
+            "peak_3d": peak_3d,
+            "max_wind": max_wind,
+            "top_event": str(top3.iloc[0]["事件名稱"]),
+        }
+    except Exception:
+        return None
+
+
+def generate_ai_advice_html(
+    api_key_input,
+    store_name,
+    veg_name,
+    price_val,
+    is_real,
+    px_kg,
+    ws_avg,
+    ratio,
+    cert,
+    origin,
+    farm,
+    trace_code,
+    note,
+    weather_ctx,
+):
+    """優先使用 Gemini 2.5 Flash 即時生成，無金鑰或呼叫失敗時自動改用規則報告。"""
+    effective_key = (api_key_input or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    price_type_txt = "門市實報架上價" if is_real else "依鄰近批發均價推估的參考價"
+
+    weather_prompt_line = "產地氣象風險：暫無即時預報資料。"
+    if weather_ctx:
+        weather_prompt_line = (
+            f"產地氣象風險（{weather_ctx['area_short']}）：未來 7 天 3 日峰值雨量 {weather_ctx['peak_3d']} mm、"
+            f"最大陣風 {weather_ctx['max_wind']} km/h，預估批發漲幅 {weather_ctx['surge_pct']}%（{weather_ctx['risk_badge']}，遞延：{weather_ctx['lag']}）。"
+        )
+
+    prompt = (
+        "你是台灣生鮮買菜與食安顧問，請用繁體中文 180 字內分 4 點簡潔回答：\n"
+        f"門市：{store_name}\n"
+        f"商品：{veg_name}｜價格：{price_val} 元（{price_type_txt}，換算 {px_kg} 元/公斤）\n"
+        f"鄰近批發均價：{ws_avg} 元/公斤（零售/批發約 {ratio} 倍）\n"
+        f"產地與農場：{origin}（{farm}）｜認證：{cert}（追溯碼：{trace_code}）｜備註：{note}\n"
+        f"{weather_prompt_line}\n"
+        "請給：1. 價格合理性評語 2. 產地與認證解讀 3. 本週採買時機建議（結合天氣風險） 4. 一道 10 分鐘快手料理。"
+    )
+
+    err_banner = ""
+    if effective_key:
+        try:
+            api_url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"gemini-2.5-flash:generateContent?key={effective_key}"
+            )
+            res = requests.post(
+                api_url,
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=20,
+            )
+            res.raise_for_status()
+            data = res.json()
+            candidates = data.get("candidates") or []
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts") or []
+                ai_text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                if ai_text:
+                    safe_ai = html.escape(ai_text).replace("\n", "<br>")
+                    return (
+                        f"<div class='ai-box'><b>✨ Gemini AI 即時跨模組分析報告</b>"
+                        f"<span class='src-tag src-real'>AI 生成</span><br><br>{safe_ai}</div>"
+                    )
+            err_banner = "⚠️ Gemini 回傳內容為空，已自動切換為系統智慧分析。"
+        except Exception as e:
+            safe_err = str(e).replace(effective_key, "***")
+            err_banner = f"⚠️ Gemini API 呼叫失敗（{html.escape(safe_err[:80])}），已自動切換為系統智慧分析。"
+
+    # 規則式備援報告（免金鑰也能順暢 Demo）
+    if ratio <= 2.3:
+        price_comment = "CP 值極高，接近產地批發區間或有門市促銷，建議優先入手。"
+    elif ratio <= 3.2:
+        price_comment = "屬於超市冷鏈小包裝的合理零售區間，若想再省預算可留意傍晚惜食貼紙。"
+    else:
+        price_comment = "換算單價相對批發均價偏高，建議搭配當季特價或改選耐放根莖菇類平衡菜籃預算。"
+
+    if weather_ctx:
+        if weather_ctx["surge_pct"] >= 25:
+            buy_timing = (
+                f"{html.escape(weather_ctx['area_short'])}近期風雨偏強，預估漲幅 "
+                f"<b>+{weather_ctx['surge_pct']}%</b>（{html.escape(weather_ctx['lag'])}），"
+                f"建議趁目前價格平穩先適量採買，或改搭紅蘿蔔／洋蔥／金針菇避險。"
+            )
+        elif weather_ctx["surge_pct"] >= 12:
+            buy_timing = (
+                f"{html.escape(weather_ctx['area_short'])}有局部降雨，預估漲幅 "
+                f"<b>+{weather_ctx['surge_pct']}%</b>，可留意後續 3～7 天菜價波動。"
+            )
+        else:
+            buy_timing = (
+                f"{html.escape(weather_ctx['area_short'])}未來 7 天天氣相對穩定（預估波動 "
+                f"<b>+{weather_ctx['surge_pct']}%</b>），按日常需求採買即可。"
+            )
+    else:
+        buy_timing = "可切換至「⛈️ 天氣與漲價預測雷達」分頁查看最新產地豪雨與颱風預警。"
+
+    trace_note = f"追溯碼 <code>{html.escape(str(trace_code))}</code>" if str(trace_code).strip() else "未填追溯碼"
+    header_tip = (
+        f"<div style='color:#B45309;font-size:0.84rem;margin-bottom:8px;'>{err_banner}</div>"
+        if err_banner
+        else "<span style='color:#64748B;font-size:0.83rem;'>（左側填入 Gemini Key 或設定 GEMINI_API_KEY 可升級生成式 AI）</span>"
+    )
+    return (
+        f"<div class='ai-box'>"
+        f"<b>🤖 系統智慧分析報告</b> {header_tip}<br><br>"
+        f"<b>1. 價格合理性評語</b>：{html.escape(str(veg_name))}（{price_type_txt}）換算約 "
+        f"<b>NT$ {px_kg} / 公斤</b>，約為批發均價 NT$ {ws_avg} 的 <b>{ratio} 倍</b>。{price_comment}<br>"
+        f"<b>2. 產地與認證解讀</b>：{cert_badge_html(cert)}｜{html.escape(str(origin))}（{html.escape(str(farm))}），"
+        f"{trace_note}，備註：{html.escape(str(note))}。建議可透過右側「官方查核快速通道」覆核包裝批次。<br>"
+        f"<b>3. 採買時機建議</b>：{buy_timing}<br>"
+        f"<b>4. 10 分鐘快手料理</b>：大火爆香蒜片後放入「{html.escape(str(veg_name))}」快炒 90 秒加少許鹽起鍋，鎖住鮮甜與口感。"
+        f"</div>"
+    )
+
+
+# ==========================================
+# 8. 雙核心分頁（A 方案：一站式整合＋天氣預測）
+# ==========================================
+tab1, tab2 = st.tabs([
+    "🗺️ 生鮮選店・溯源與 AI 顧問",
+    "⛈️ 天氣與漲價預測雷達",
 ])
 
 # ---------- TAB 1: Google Maps 風格全台全聯地圖 ----------
@@ -1395,18 +1624,28 @@ with tab1:
         n_api = sum(1 for x in items if x["source_type"] == "api")
         n_demo = sum(1 for x in items if x["source_type"] == "demo")
 
+        lat_val = pd.to_numeric(store_row.get("lat"), errors="coerce")
+        lon_val = pd.to_numeric(store_row.get("lon"), errors="coerce")
+        nav_html = ""
+        if pd.notna(lat_val) and pd.notna(lon_val):
+            gmaps_url = f"https://www.google.com/maps/search/?api=1&query={float(lat_val):.6f},{float(lon_val):.6f}"
+            nav_html = (
+                f"<a class='store-nav-link' href='{html.escape(gmaps_url, quote=True)}' "
+                f"target='_blank' rel='noopener noreferrer'>🧭 Google 地圖導航</a>"
+            )
+
         st.markdown(f"""
         <div class="store-header-card">
             <div class="store-title">🛒 {html.escape(str(store_row['門市名稱']))}</div>
             <div class="store-meta">
-                📍 <b>門市位置</b>：{html.escape(str(store_row['地址']))}<br>
+                📍 <b>門市位置</b>：{html.escape(str(store_row['地址']))}{nav_html}<br>
                 🏛️ <b>行情對照</b>：{html.escape(str(store_row['縣市']))} ⇄ {html.escape(str(store_row['對應批發市場']))}批發市場<br>
                 📦 <b>品項來源</b>：共 {len(items)} 項 ｜ 實報 {n_real} ・API 參考 {n_api} ・範例 {n_demo}
             </div>
         </div>
         """, unsafe_allow_html=True)
 
-        # 篩選列：依 Tab 4 四大分類篩選 + 只看實報
+        # 分類篩選＋只看實報
         fc1, fc2 = st.columns([1.4, 1])
         cat_opts = ["全部分類"] + list(dict.fromkeys(it["category"] for it in STAPLE_ITEMS))
         picked_cat = fc1.selectbox("分類篩選", cat_opts, key="tab1_cat_filter", label_visibility="collapsed")
@@ -1418,9 +1657,9 @@ with tab1:
         if only_real:
             view_items = [x for x in view_items if x["is_real"]]
 
-        st.caption("ℹ️ 標示「非即時批次」者為依區域與品類配對之政府 API／參考資料；實拍包裝後可用下方表單覆蓋為門市實報。")
+        st.caption("ℹ️ 卡片已內嵌官方認證查核入口；標示「非即時批次」者為依區域配對之參考資料，實拍包裝後可用下方表單覆蓋。")
 
-        with st.container(height=470):
+        with st.container(height=420):
             if not view_items:
                 st.info("目前篩選條件下尚無品項，可切換回「全部分類」或取消勾選「只看門市實報」。")
             for item in view_items:
@@ -1430,6 +1669,7 @@ with tab1:
                     "api": "src-api",
                     "demo": "src-demo",
                 }.get(item["source_type"], "src-demo")
+                portal = get_portal_for_cert(item["cert"])
                 st.markdown(f"""
                 <div class="veggie-card">
                     <div class="veggie-top">
@@ -1443,6 +1683,7 @@ with tab1:
                         {cert_badge_html(item['cert'])}<span style="color:#64748B;">追溯碼：{html.escape(str(item['trace_code']))}</span><span class="src-tag {src_cls}">{html.escape(item['source_label'])}</span><br>
                         🚜 <b>菜的來源地</b>：{html.escape(str(item['origin']))}（{html.escape(str(item['farm']))}）<br>
                         📊 <b>鄰近批發均價</b>：NT$ {item['ws_price']} / 公斤 ｜ 📝 {html.escape(item['note'])}
+                        <a class="tap-official-link" href="{html.escape(portal['url'], quote=True)}" target="_blank" rel="noopener noreferrer">↗ 前往{html.escape(portal['short'])}覆核</a>
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -1462,11 +1703,11 @@ with tab1:
                     min_value=0.05,
                     value=0.25,
                     step=0.05,
-                    help="參考：葉菜小包約 0.25、花椰菜約 0.45、大白菜約 0.9、高麗菜約 1.2"
+                    help="參考：葉菜小包約 0.25、花椰菜約 0.45、大白菜約 0.9、高麗菜約 1.2",
                 )
                 r_cert = rc4.selectbox(
                     "包裝政府認證",
-                    ["產銷履歷 (TAP)", "台灣有機農產品", "CAS 台灣優良農產品", "臺灣農產品生產追溯 (QR)", "一般生鮮"]
+                    ["產銷履歷 (TAP)", "台灣有機農產品", "CAS 台灣優良農產品", "臺灣農產品生產追溯 (QR)", "一般生鮮"],
                 )
 
                 rc5, rc6 = st.columns(2)
@@ -1485,30 +1726,16 @@ with tab1:
                         "產地縣市": r_origin.strip(),
                         "包裝追溯碼": r_trace.strip(),
                         "回報備註": r_note.strip(),
-                        "更新時間": datetime.now().strftime("%Y-%m-%d %H:%M")
+                        "更新時間": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     }])
                     st.session_state.retail_reports = pd.concat([new_row, st.session_state.retail_reports], ignore_index=True)
                     st.session_state.retail_reports.to_csv(REPORTS_CSV_FILE, index=False, encoding="utf-8-sig")
                     st.success("已永久儲存並更新上方商品卡片！")
                     st.rerun()
 
-# ---------- TAB 2: 菜源與政府認證總查詢 ----------
-with tab2:
-    h_col, r_col = st.columns([4.2, 1])
-    h_col.markdown("### 🛡️ 台灣農產品菜源與政府認證查核中心")
-    if r_col.button("🔄 重整認證資料", key="tab2_reload_btn", width="stretch"):
-        fetch_tap_certifications.clear()
-        st.rerun()
-    st.caption(f"資料來源狀態：{tap_src}")
-
-    with st.expander("ℹ️ 資料來源說明與使用限制（為何採用「本地快取＋官方查核入口」雙軌設計？）"):
-        st.markdown(
-            "1. **公開 API 邊界**：政府開放資料收錄的是驗證與農戶溯源紀錄，**不會公開全聯單一門市當下架上某包菜的批次對應**，該資訊僅印於實體包裝貼紙上。\n"
-            "2. **混合查核設計**：本頁上半部可輸入追溯碼／關鍵字或貼上查驗網址，先比對本地資料與門市實報，再直達官方網站覆核；下半部則呈現官方快取／API 統計與篩選清單。\n"
-            "3. **欄位與效期說明**：多數政府網站查驗表單不支援直接把 `?code=` 塞進網址，因此提供「一鍵複製追溯碼＋直達官方系統」最穩定；若 API 未附到期欄位，系統會如實標示「未附效期」。"
-        )
-
-    # 複製後補齊必要欄位（避免直接修改 cache_data 回傳物件）
+    # ==========================================
+    # 共用認證與實報 DataFrame（供下方快速查核＋AI 顧問＋統計儀表板共用）
+    # ==========================================
     tap_view_df = tap_df.copy()
     for col, default_val in [
         ("產地縣市", "其他 / 未標示"),
@@ -1518,207 +1745,344 @@ with tab2:
         if col not in tap_view_df.columns:
             tap_view_df[col] = default_val
 
-    reps_tab2 = st.session_state.retail_reports.copy() if "retail_reports" in st.session_state else pd.DataFrame()
+    reps_shared = st.session_state.retail_reports.copy() if "retail_reports" in st.session_state else pd.DataFrame()
     for c in ["產地縣市", "包裝追溯碼"]:
-        if not reps_tab2.empty and c not in reps_tab2.columns:
-            reps_tab2[c] = ""
+        if not reps_shared.empty and c not in reps_shared.columns:
+            reps_shared[c] = ""
 
-    # ===== 上半部：官方查核快速通道（免 QR Code） =====
-    with st.container(border=True):
-        st.markdown("#### 🔗 官方查核快速通道（輸入追溯碼 / 貼上網址）")
-        st.caption("輸入包裝上的追溯碼或關鍵字，或直接貼上 http(s):// 查驗網址；免掃 QR Code 即可先比對本地庫並直達官方覆核。")
+    st.markdown("")
 
-        qk1, qk2 = st.columns([2.1, 1.1])
-        quick_input = qk1.text_input(
-            "快速查核輸入",
-            key="tab2_quick_input",
-            placeholder="輸入追溯碼、菜名（例：115098210442、高麗菜）或貼上 https://... 網址",
-            label_visibility="collapsed",
-        )
-        portal_key = qk2.selectbox(
-            "選擇官方查驗系統",
-            list(OFFICIAL_PORTALS.keys()),
-            key="tab2_portal_pick",
-            label_visibility="collapsed",
-        )
-        selected_portal = OFFICIAL_PORTALS[portal_key]
-        raw_q = quick_input.strip()
+    # ==========================================
+    # 整合雙欄操作區：左 = AI 買菜與食安顧問（原 Tab 3）｜右 = 官方查核快速通道（精簡版 Tab 2）
+    # ==========================================
+    col_ai, col_quick = st.columns([1.25, 1.0], gap="large")
 
-        if raw_q:
-            if raw_q.lower().startswith(("http://", "https://")):
-                safe_url, host, is_gov = validate_external_url(raw_q)
-                if safe_url:
-                    if is_gov:
-                        st.success(f"偵測到政府或驗證單位網域（`{host}`），可放心開啟查驗。")
-                    else:
-                        st.warning(f"偵測到外部網域（`{host}`），非 `.gov.tw` / `.org.tw` 網域，開啟前請確認包裝來源是否正確。")
-                    st.link_button("↗ 在新分頁開啟貼上的查驗網址", safe_url, type="primary")
-                else:
-                    st.error("網址格式不正確，請確認是否為完整的 http:// 或 https:// 網址。")
-            else:
-                raw_q_norm = raw_q.replace("臺", "台")
-                # 1) 查認證庫（優先精確追溯碼比對，找不到再做關鍵字模糊比對）
-                exact_mask = (
-                    tap_view_df["追溯碼"].fillna("").astype(str).str.strip().str.lower() == raw_q.lower()
+    with col_ai:
+        with st.container(border=True):
+            st.markdown("#### 🤖 AI 買菜與食安顧問（連動當前門市＋產地天氣）")
+            ai_mode = st.radio(
+                "分析對象來源",
+                ["目前門市品項", "全部門市實報紀錄"],
+                horizontal=True,
+                key="tab1_ai_mode",
+                label_visibility="collapsed",
+            )
+
+            ai_ready = False
+            ai_payload = {}
+            weather_ctx = None
+            ai_sig = None
+
+            if ai_mode == "目前門市品項":
+                pick_item_idx = st.selectbox(
+                    "選擇要交給 AI 分析的蔬果：",
+                    options=list(range(len(items))),
+                    format_func=lambda i: f"{items[i]['name']}｜{items[i]['price_label']}",
+                    key="tab1_ai_item_pick",
                 )
-                tap_exact = tap_view_df[exact_mask]
-                if not tap_exact.empty:
-                    tap_hits = tap_exact
-                    match_note = "追溯碼精確命中"
+                sel = items[pick_item_idx]
+                p_val, w_kg, px_kg, ws_avg, ratio = calc_item_price_metrics(sel, store_row["門市名稱"], reps_shared)
+                weather_ctx = get_weather_context_for_category(sel["category"])
+                ai_ready = True
+                ai_sig = ("store_item", str(store_row["門市ID"]), sel["name"], sel["price_label"], sel["trace_code"])
+                ai_payload = {
+                    "store_name": str(store_row["門市名稱"]),
+                    "veg_name": str(sel["name"]),
+                    "price_val": p_val,
+                    "is_real": bool(sel["is_real"]),
+                    "px_kg": px_kg,
+                    "ws_avg": ws_avg,
+                    "ratio": ratio,
+                    "cert": str(sel["cert"]),
+                    "origin": str(sel["origin"]),
+                    "farm": str(sel["farm"]),
+                    "trace_code": str(sel["trace_code"]),
+                    "note": str(sel["note"]),
+                    "weight_kg": w_kg,
+                }
+            else:
+                if reps_shared.empty:
+                    st.info("目前尚無門市實報紀錄，請先在上方右欄表單新增，或切換回「目前門市品項」。")
                 else:
-                    t_cols = [c for c in ["追溯碼", "產品名稱", "生產者/農場", "產地"] if c in tap_view_df.columns]
-                    t_blob = (
-                        tap_view_df[t_cols]
-                        .fillna("")
-                        .astype(str)
-                        .agg(" ".join, axis=1)
-                        .str.replace("臺", "台", regex=False)
+                    pick_rep_idx = st.selectbox(
+                        "選擇一筆門市實報紀錄：",
+                        options=reps_shared.index.tolist(),
+                        format_func=lambda i: f"🛒 {reps_shared.loc[i, '門市名稱']} — {reps_shared.loc[i, '蔬菜名稱']}（NT$ {reps_shared.loc[i, '全聯售價(元/包或顆)']}）",
+                        key="tab1_ai_rep_pick",
                     )
-                    tap_hits = tap_view_df[t_blob.str.contains(raw_q_norm, case=False, na=False, regex=False)]
-                    match_note = "關鍵字比對命中"
+                    r = reps_shared.loc[pick_rep_idx]
+                    p_num = pd.to_numeric(r.get("全聯售價(元/包或顆)"), errors="coerce")
+                    w_num = pd.to_numeric(r.get("約略重量(公斤)"), errors="coerce")
+                    p_val = int(round(float(p_num))) if pd.notna(p_num) else 0
+                    w_kg = max(float(w_num), 0.05) if pd.notna(w_num) else 0.25
+                    px_kg = round(p_val / w_kg, 1)
+                    kw = str(r.get("對應批發關鍵字", ""))
+                    m_ws = wholesale_df[wholesale_df["作物名稱"].str.contains(kw, na=False, regex=False)]
+                    ws_avg = round(float(m_ws["平均價"].mean()), 1) if not m_ws.empty else 30.0
+                    ratio = round(px_kg / max(ws_avg, 1.0), 1)
 
-                # 2) 查 Tab 1 門市實報
-                rep_hits = pd.DataFrame()
-                if not reps_tab2.empty:
-                    r_cols = [c for c in ["包裝追溯碼", "蔬菜名稱", "門市名稱", "產地縣市"] if c in reps_tab2.columns]
-                    r_blob = (
-                        reps_tab2[r_cols]
-                        .fillna("")
-                        .astype(str)
-                        .agg(" ".join, axis=1)
-                        .str.replace("臺", "台", regex=False)
+                    matched_spec = next((sp for sp in STAPLE_ITEMS if sp["report_kw"] == kw), None)
+                    cat_name = matched_spec["category"] if matched_spec else "短期葉菜類"
+                    weather_ctx = get_weather_context_for_category(cat_name)
+
+                    rep_origin = str(r.get("產地縣市", "")).strip() or "未填寫（依包裝為準）"
+                    rep_trace = str(r.get("包裝追溯碼", "")).strip() or "未填寫"
+                    ai_ready = True
+                    ai_sig = ("report", str(pick_rep_idx), str(r.get("更新時間", "")), str(r.get("蔬菜名稱", "")))
+                    ai_payload = {
+                        "store_name": str(r.get("門市名稱", "")),
+                        "veg_name": str(r.get("蔬菜名稱", "")),
+                        "price_val": p_val,
+                        "is_real": True,
+                        "px_kg": px_kg,
+                        "ws_avg": ws_avg,
+                        "ratio": ratio,
+                        "cert": str(r.get("標示認證", "未標示")),
+                        "origin": rep_origin,
+                        "farm": "門市實報",
+                        "trace_code": rep_trace,
+                        "note": str(r.get("回報備註", "")),
+                        "weight_kg": round(w_kg, 2),
+                    }
+
+            if ai_ready:
+                ak1, ak2, ak3 = st.columns(3)
+                ak1.metric(
+                    "換算零售單價",
+                    f"NT$ {ai_payload['px_kg']} / kg",
+                    delta=f"{'實報' if ai_payload['is_real'] else '參考'} NT$ {ai_payload['price_val']}（約 {ai_payload['weight_kg']}kg）",
+                )
+                ak2.metric("鄰近批發均價", f"NT$ {ai_payload['ws_avg']} / kg", delta="農業部交易行情")
+                ak3.metric("零售／批發倍數", f"{ai_payload['ratio']} x", delta=ai_payload["cert"])
+
+                if weather_ctx:
+                    st.markdown(
+                        f"<div class='ai-weather-pill'>🌦️ 產地天氣連動：{html.escape(weather_ctx['area_short'])} ｜ "
+                        f"{html.escape(weather_ctx['risk_badge'])}（預估 +{weather_ctx['surge_pct']}% ・ {html.escape(weather_ctx['lag'])}）</div>",
+                        unsafe_allow_html=True,
                     )
-                    rep_hits = reps_tab2[r_blob.str.contains(raw_q_norm, case=False, na=False, regex=False)]
+                st.write("")
 
-                if not tap_hits.empty or not rep_hits.empty:
-                    st.success(f"本地比對完成（{match_note}）：認證庫 **{len(tap_hits)}** 筆 ｜ 門市實報 **{len(rep_hits)}** 筆")
-
-                    for _, hr in tap_hits.head(3).iterrows():
-                        h_portal = get_portal_for_cert(hr["政府認證標章"])
-                        h_src = str(hr.get("資料來源類型", "示範範例"))
-                        h_src_cls = "src-demo" if h_src == "示範範例" else "src-api"
-                        st.markdown(
-                            f"<div class='quick-result-card'>"
-                            f"<b>🥬 {html.escape(str(hr['產品名稱']))}</b> {cert_badge_html(hr['政府認證標章'])}"
-                            f"<span class='src-tag {h_src_cls}'>{html.escape(h_src)}</span><br>"
-                            f"📍 <b>產地</b>：{html.escape(str(hr['產地']))} ｜ "
-                            f"🚜 <b>農場</b>：{html.escape(str(hr['生產者/農場']))}<br>"
-                            f"🔢 追溯碼：<code class='tap-code'>{html.escape(str(hr['追溯碼']))}</code> ｜ "
-                            f"🏛️ 驗證機構：{html.escape(str(hr['驗證機構']))} ｜ "
-                            f"狀態：{html.escape(str(hr['效期狀態']))}"
-                            f"<a class='tap-official-link' href='{html.escape(h_portal['url'], quote=True)}' target='_blank' rel='noopener noreferrer'>↗ 前往{html.escape(h_portal['short'])}覆核</a>"
-                            f"</div>",
-                            unsafe_allow_html=True,
+                if st.button("✨ 產生 AI 買菜與食安分析報告", type="primary", key="tab1_ai_btn", width="stretch"):
+                    with st.spinner("正在整合菜價、認證與產地天氣產生分析..."):
+                        report_html = generate_ai_advice_html(
+                            gemini_key,
+                            ai_payload["store_name"],
+                            ai_payload["veg_name"],
+                            ai_payload["price_val"],
+                            ai_payload["is_real"],
+                            ai_payload["px_kg"],
+                            ai_payload["ws_avg"],
+                            ai_payload["ratio"],
+                            ai_payload["cert"],
+                            ai_payload["origin"],
+                            ai_payload["farm"],
+                            ai_payload["trace_code"],
+                            ai_payload["note"],
+                            weather_ctx,
                         )
-                    if len(tap_hits) > 3:
-                        st.caption(f"其餘 {len(tap_hits) - 3} 筆符合紀錄可在下方儀表板搜尋查看。")
+                        st.session_state["tab1_last_ai"] = {"sig": ai_sig, "html": report_html}
 
-                    for _, rr in rep_hits.head(2).iterrows():
-                        r_trace = str(rr.get("包裝追溯碼", "")).strip() or "未填寫"
-                        r_origin = str(rr.get("產地縣市", "")).strip() or "未填寫"
-                        st.markdown(
-                            f"<div class='quick-result-card'>"
-                            f"<b>🛒 {html.escape(str(rr['門市名稱']))} — {html.escape(str(rr['蔬菜名稱']))}</b>"
-                            f"<span class='src-tag src-real'>門市實報</span><br>"
-                            f"📍 產地：{html.escape(r_origin)} ｜ 🔢 追溯碼：<code class='tap-code'>{html.escape(r_trace)}</code> ｜ "
-                            f"💰 實報 NT$ {html.escape(str(rr.get('全聯售價(元/包或顆)', '-')))} ｜ "
-                            f"{html.escape(str(rr.get('回報備註', '')))}"
-                            f"</div>",
-                            unsafe_allow_html=True,
+                saved_ai = st.session_state.get("tab1_last_ai")
+                if saved_ai and saved_ai.get("sig") == ai_sig:
+                    st.markdown(saved_ai["html"], unsafe_allow_html=True)
+
+    with col_quick:
+        with st.container(border=True):
+            st.markdown("#### 🔗 官方查核快速通道（免 QR Code）")
+            sample_hint = next(
+                (str(it["trace_code"]) for it in items if not str(it["trace_code"]).startswith("DEMO-") and str(it["trace_code"]) != "未填寫"),
+                "115098210442",
+            )
+            st.caption("輸入追溯碼、關鍵字或貼上 http(s):// 查驗網址；先比對本地庫與實報，再直達官方覆核。")
+            st.markdown(
+                f"本門市可試輸：<span class='quick-hint-chip'>{html.escape(sample_hint)}</span>",
+                unsafe_allow_html=True,
+            )
+
+            quick_input = st.text_input(
+                "快速查核輸入",
+                key="tab1_quick_input",
+                placeholder="輸入追溯碼、菜名（例：115098210442、高麗菜）或貼上 https://... 網址",
+                label_visibility="collapsed",
+            )
+            portal_key = st.selectbox(
+                "選擇官方查驗系統",
+                list(OFFICIAL_PORTALS.keys()),
+                key="tab1_portal_pick",
+                label_visibility="collapsed",
+            )
+            selected_portal = OFFICIAL_PORTALS[portal_key]
+            raw_q = quick_input.strip()
+
+            if raw_q:
+                if raw_q.lower().startswith(("http://", "https://")):
+                    safe_url, host, is_gov = validate_external_url(raw_q)
+                    if safe_url:
+                        if is_gov:
+                            st.success(f"偵測到政府或驗證單位網域（`{host}`），可放心開啟查驗。")
+                        else:
+                            st.warning(f"偵測到外部網域（`{host}`），非 `.gov.tw` / `.org.tw`，開啟前請確認包裝來源。")
+                        st.link_button("↗ 在新分頁開啟貼上的查驗網址", safe_url, type="primary", width="stretch")
+                    else:
+                        st.error("網址格式不正確，請確認是否為完整的 http:// 或 https:// 網址。")
+                else:
+                    raw_q_norm = raw_q.replace("臺", "台")
+                    exact_mask = (
+                        tap_view_df["追溯碼"].fillna("").astype(str).str.strip().str.lower() == raw_q.lower()
+                    )
+                    tap_exact = tap_view_df[exact_mask]
+                    if not tap_exact.empty:
+                        tap_hits = tap_exact
+                        match_note = "追溯碼精確命中"
+                    else:
+                        t_cols = [c for c in ["追溯碼", "產品名稱", "生產者/農場", "產地"] if c in tap_view_df.columns]
+                        t_blob = (
+                            tap_view_df[t_cols]
+                            .fillna("")
+                            .astype(str)
+                            .agg(" ".join, axis=1)
+                            .str.replace("臺", "台", regex=False)
                         )
+                        tap_hits = tap_view_df[t_blob.str.contains(raw_q_norm, case=False, na=False, regex=False)]
+                        match_note = "關鍵字比對命中"
 
-                    first_code = str(tap_hits.iloc[0]["追溯碼"]) if not tap_hits.empty else raw_q
-                    target_portal = get_portal_for_cert(tap_hits.iloc[0]["政府認證標章"]) if not tap_hits.empty else selected_portal
-                    cc1, cc2 = st.columns([1.4, 1])
-                    with cc1:
-                        st.caption("點右側複製鈕複製追溯碼，再到官網貼上覆核：")
+                    rep_hits = pd.DataFrame()
+                    if not reps_shared.empty:
+                        r_cols = [c for c in ["包裝追溯碼", "蔬菜名稱", "門市名稱", "產地縣市"] if c in reps_shared.columns]
+                        r_blob = (
+                            reps_shared[r_cols]
+                            .fillna("")
+                            .astype(str)
+                            .agg(" ".join, axis=1)
+                            .str.replace("臺", "台", regex=False)
+                        )
+                        rep_hits = reps_shared[r_blob.str.contains(raw_q_norm, case=False, na=False, regex=False)]
+
+                    if not tap_hits.empty or not rep_hits.empty:
+                        st.success(f"本地比對完成（{match_note}）：認證庫 **{len(tap_hits)}** 筆 ｜ 實報 **{len(rep_hits)}** 筆")
+                        for _, hr in tap_hits.head(2).iterrows():
+                            h_portal = get_portal_for_cert(hr["政府認證標章"])
+                            h_src = str(hr.get("資料來源類型", "示範範例"))
+                            h_src_cls = "src-demo" if h_src == "示範範例" else "src-api"
+                            st.markdown(
+                                f"<div class='quick-result-card'>"
+                                f"<b>🥬 {html.escape(str(hr['產品名稱']))}</b> {cert_badge_html(hr['政府認證標章'])}"
+                                f"<span class='src-tag {h_src_cls}'>{html.escape(h_src)}</span><br>"
+                                f"📍 {html.escape(str(hr['產地']))} ｜ 🚜 {html.escape(str(hr['生產者/農場']))}<br>"
+                                f"🔢 <code class='tap-code'>{html.escape(str(hr['追溯碼']))}</code> ｜ "
+                                f"狀態：{html.escape(str(hr['效期狀態']))}"
+                                f"<a class='tap-official-link' href='{html.escape(h_portal['url'], quote=True)}' target='_blank' rel='noopener noreferrer'>↗ {html.escape(h_portal['short'])}</a>"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                        for _, rr in rep_hits.head(1).iterrows():
+                            r_trace = str(rr.get("包裝追溯碼", "")).strip() or "未填寫"
+                            r_origin = str(rr.get("產地縣市", "")).strip() or "未填寫"
+                            st.markdown(
+                                f"<div class='quick-result-card'>"
+                                f"<b>🛒 {html.escape(str(rr['門市名稱']))} — {html.escape(str(rr['蔬菜名稱']))}</b>"
+                                f"<span class='src-tag src-real'>門市實報</span><br>"
+                                f"📍 {html.escape(r_origin)} ｜ 🔢 <code class='tap-code'>{html.escape(r_trace)}</code> ｜ "
+                                f"NT$ {html.escape(str(rr.get('全聯售價(元/包或顆)', '-')))}"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                        first_code = str(tap_hits.iloc[0]["追溯碼"]) if not tap_hits.empty else raw_q
+                        target_portal = get_portal_for_cert(tap_hits.iloc[0]["政府認證標章"]) if not tap_hits.empty else selected_portal
+                        st.caption("點右側圖示一鍵複製追溯碼，再到官網貼上覆核：")
                         st.code(first_code, language=None)
-                    with cc2:
-                        st.write("")
                         st.link_button(
                             f"↗ 前往{target_portal['short']}覆核",
                             target_portal["url"],
                             type="primary",
                             width="stretch",
                         )
-                else:
-                    st.info(
-                        f"本地快取／API 與門市實報中查無「**{raw_q}**」（政府驗證資料庫筆數龐大，目前僅收錄抽樣區間，查無屬正常現象）。請複製代碼後前往官方系統查驗："
-                    )
-                    nc1, nc2 = st.columns([1.4, 1])
-                    with nc1:
-                        st.caption("點右上角圖示一鍵複製：")
+                    else:
+                        st.info(f"本地資料查無「**{raw_q}**」，請複製代碼前往官方系統查驗：")
                         st.code(raw_q, language=None)
-                    with nc2:
-                        st.write("")
                         st.link_button(
                             f"↗ 前往 {selected_portal['short']}",
                             selected_portal["url"],
                             type="primary",
                             width="stretch",
                         )
-                    st.caption(f"💡 查詢提示：{selected_portal['tip']} 若是全聯架上實拍包裝，也可切回 Tab 1 回報建檔。")
-        else:
-            pcols = st.columns(len(OFFICIAL_PORTALS))
-            for col, (p_label, p_info) in zip(pcols, OFFICIAL_PORTALS.items()):
-                col.link_button(f"↗ {p_info['short']}", p_info["url"], width="stretch")
-            st.caption("💡 提示：直接點上方按鈕可開啟各政府官方查驗網站；輸入追溯碼則會先查本地資料，再帶出對應官方入口。")
-
-    # ===== 下半部：本地快取／API 統計與查核儀表板 =====
-    if st.session_state.pop("pending_tab2_reset", False):
-        st.session_state.tab2_search = ""
-        st.session_state.tab2_cert = "全部標章"
-        st.session_state.tab2_county = "全部縣市"
-        st.session_state.tab2_org = "全部機構"
-        st.session_state.tab2_src = "全部來源"
-        st.session_state.tab2_page = 1
-
-    official_cnt = int(tap_view_df["資料來源類型"].isin(["官方 API", "官方快取"]).sum())
-    demo_cnt = int((tap_view_df["資料來源類型"] == "示範範例").sum())
-    county_series_all = tap_view_df["產地縣市"].astype(str)
-    valid_county_cnt = int(county_series_all[~county_series_all.isin(["其他 / 未標示", "未提供", ""])].nunique())
-    org_series_all = tap_view_df["驗證機構"].astype(str)
-    valid_org_cnt = int(org_series_all[~org_series_all.isin(["未標示", "未提供", ""])].nunique())
-
-    if not reps_tab2.empty:
-        real_trace_cnt = int(reps_tab2["包裝追溯碼"].fillna("").astype(str).str.strip().ne("").sum())
-        real_origin_cnt = int(reps_tab2["產地縣市"].fillna("").astype(str).str.strip().ne("").sum())
-    else:
-        real_trace_cnt, real_origin_cnt = 0, 0
-
-    tk1, tk2, tk3, tk4 = st.columns(4)
-    tk1.metric("總收錄認證筆數", f"{len(tap_view_df):,} 筆", delta=f"官方 {official_cnt} ・範例 {demo_cnt}")
-    tk2.metric("涵蓋產地縣市", f"{valid_county_cnt} 縣市", delta="政府認證庫統計")
-    tk3.metric("第三方驗證機構", f"{valid_org_cnt} 家", delta="不含未標示項目")
-    tk4.metric("門市實報紀錄", f"{len(reps_tab2)} 筆", delta=f"含追溯碼 {real_trace_cnt} ・含產地 {real_origin_cnt}")
+                        st.caption(f"💡 {selected_portal['tip']}")
+            else:
+                st.caption("直接開啟各政府官方查驗網站：")
+                p_items = list(OFFICIAL_PORTALS.values())
+                row1 = st.columns(3)
+                for c_box, p_info in zip(row1, p_items[:3]):
+                    c_box.link_button(f"↗ {p_info['short']}", p_info["url"], width="stretch")
+                if len(p_items) > 3:
+                    row2 = st.columns(len(p_items[3:]))
+                    for c_box, p_info in zip(row2, p_items[3:]):
+                        c_box.link_button(f"↗ {p_info['short']}", p_info["url"], width="stretch")
+                st.caption("💡 多數政府網站不支援網址直帶追溯碼，建議輸入後用「一鍵複製＋直達按鈕」查詢最穩。")
 
     st.markdown("")
 
-    cert_opts = ["全部標章"] + sorted(tap_view_df["政府認證標章"].dropna().astype(str).unique().tolist())
-    raw_counties = sorted(tap_view_df["產地縣市"].dropna().astype(str).unique().tolist())
-    if "其他 / 未標示" in raw_counties:
-        raw_counties = [c for c in raw_counties if c != "其他 / 未標示"] + ["其他 / 未標示"]
-    county_opts = ["全部縣市"] + raw_counties
-    org_opts = ["全部機構"] + sorted(tap_view_df["驗證機構"].dropna().astype(str).unique().tolist())
-    src_opts = ["全部來源"] + sorted(tap_view_df["資料來源類型"].dropna().astype(str).unique().tolist())
+    # ==========================================
+    # 底部摺疊區：完整政府認證資料庫與統計儀表板（原 Tab 2 下半部）
+    # ==========================================
+    with st.expander("📊 展開完整政府認證資料庫與統計儀表板（KPI / 篩選 / 圖表 / 匯出 CSV）", expanded=False):
+        h_col, r_col = st.columns([4.2, 1])
+        h_col.caption(f"資料來源狀態：{tap_src}")
+        if r_col.button("🔄 重整認證資料", key="tab2_reload_btn", width="stretch"):
+            fetch_tap_certifications.clear()
+            st.rerun()
 
-    for key, opts in [
-        ("tab2_cert", cert_opts),
-        ("tab2_county", county_opts),
-        ("tab2_org", org_opts),
-        ("tab2_src", src_opts),
-    ]:
-        if key not in st.session_state or st.session_state[key] not in opts:
-            st.session_state[key] = opts[0]
-    if "tab2_search" not in st.session_state:
-        st.session_state.tab2_search = ""
+        if st.session_state.pop("pending_tab2_reset", False):
+            st.session_state.tab2_search = ""
+            st.session_state.tab2_cert = "全部標章"
+            st.session_state.tab2_county = "全部縣市"
+            st.session_state.tab2_org = "全部機構"
+            st.session_state.tab2_src = "全部來源"
+            st.session_state.tab2_page = 1
 
-    with st.container(border=True):
+        official_cnt = int(tap_view_df["資料來源類型"].isin(["官方 API", "官方快取"]).sum())
+        demo_cnt = int((tap_view_df["資料來源類型"] == "示範範例").sum())
+        county_series_all = tap_view_df["產地縣市"].astype(str)
+        valid_county_cnt = int(county_series_all[~county_series_all.isin(["其他 / 未標示", "未提供", ""])].nunique())
+        org_series_all = tap_view_df["驗證機構"].astype(str)
+        valid_org_cnt = int(org_series_all[~org_series_all.isin(["未標示", "未提供", ""])].nunique())
+
+        if not reps_shared.empty:
+            real_trace_cnt = int(reps_shared["包裝追溯碼"].fillna("").astype(str).str.strip().ne("").sum())
+            real_origin_cnt = int(reps_shared["產地縣市"].fillna("").astype(str).str.strip().ne("").sum())
+        else:
+            real_trace_cnt, real_origin_cnt = 0, 0
+
+        tk1, tk2, tk3, tk4 = st.columns(4)
+        tk1.metric("總收錄認證筆數", f"{len(tap_view_df):,} 筆", delta=f"官方 {official_cnt} ・範例 {demo_cnt}")
+        tk2.metric("涵蓋產地縣市", f"{valid_county_cnt} 縣市", delta="政府認證庫統計")
+        tk3.metric("第三方驗證機構", f"{valid_org_cnt} 家", delta="不含未標示項目")
+        tk4.metric("門市實報紀錄", f"{len(reps_shared)} 筆", delta=f"含追溯碼 {real_trace_cnt} ・含產地 {real_origin_cnt}")
+
+        cert_opts = ["全部標章"] + sorted(tap_view_df["政府認證標章"].dropna().astype(str).unique().tolist())
+        raw_counties = sorted(tap_view_df["產地縣市"].dropna().astype(str).unique().tolist())
+        if "其他 / 未標示" in raw_counties:
+            raw_counties = [c for c in raw_counties if c != "其他 / 未標示"] + ["其他 / 未標示"]
+        county_opts = ["全部縣市"] + raw_counties
+        org_opts = ["全部機構"] + sorted(tap_view_df["驗證機構"].dropna().astype(str).unique().tolist())
+        src_opts = ["全部來源"] + sorted(tap_view_df["資料來源類型"].dropna().astype(str).unique().tolist())
+
+        for key, opts in [
+            ("tab2_cert", cert_opts),
+            ("tab2_county", county_opts),
+            ("tab2_org", org_opts),
+            ("tab2_src", src_opts),
+        ]:
+            if key not in st.session_state or st.session_state[key] not in opts:
+                st.session_state[key] = opts[0]
+        if "tab2_search" not in st.session_state:
+            st.session_state.tab2_search = ""
+
         q_col, btn_col = st.columns([4.2, 1])
         search_q = q_col.text_input(
             "篩選認證資料庫",
             key="tab2_search",
-            placeholder="🔍 在下方資料庫中篩選蔬菜名稱、產地、農場、驗證機構或追溯碼（例：高麗菜、雲林、有機）",
+            placeholder="🔍 篩選蔬菜名稱、產地、農場、驗證機構或追溯碼（例：高麗菜、雲林、有機）",
             label_visibility="collapsed",
         )
         if btn_col.button("🔄 清除篩選", key="tab2_reset_btn", width="stretch"):
@@ -1731,42 +2095,39 @@ with tab2:
         picked_org = f3.selectbox("驗證機構", org_opts, key="tab2_org")
         picked_src = f4.selectbox("資料來源", src_opts, key="tab2_src")
 
-    filtered_tap = tap_view_df.copy()
-    if picked_cert != "全部標章":
-        filtered_tap = filtered_tap[filtered_tap["政府認證標章"].astype(str) == picked_cert]
-    if picked_county != "全部縣市":
-        filtered_tap = filtered_tap[filtered_tap["產地縣市"].astype(str) == picked_county]
-    if picked_org != "全部機構":
-        filtered_tap = filtered_tap[filtered_tap["驗證機構"].astype(str) == picked_org]
-    if picked_src != "全部來源":
-        filtered_tap = filtered_tap[filtered_tap["資料來源類型"].astype(str) == picked_src]
+        filtered_tap = tap_view_df.copy()
+        if picked_cert != "全部標章":
+            filtered_tap = filtered_tap[filtered_tap["政府認證標章"].astype(str) == picked_cert]
+        if picked_county != "全部縣市":
+            filtered_tap = filtered_tap[filtered_tap["產地縣市"].astype(str) == picked_county]
+        if picked_org != "全部機構":
+            filtered_tap = filtered_tap[filtered_tap["驗證機構"].astype(str) == picked_org]
+        if picked_src != "全部來源":
+            filtered_tap = filtered_tap[filtered_tap["資料來源類型"].astype(str) == picked_src]
 
-    q_norm = search_q.strip().replace("臺", "台")
-    if q_norm:
-        search_cols = ["追溯碼", "產品名稱", "生產者/農場", "產地", "產地縣市", "驗證機構", "政府認證標章"]
-        existing_cols = [c for c in search_cols if c in filtered_tap.columns]
-        combined_text = (
-            filtered_tap[existing_cols]
-            .fillna("")
-            .astype(str)
-            .agg(" ".join, axis=1)
-            .str.replace("臺", "台", regex=False)
-        )
-        filtered_tap = filtered_tap[combined_text.str.contains(q_norm, case=False, na=False, regex=False)]
+        q_norm = search_q.strip().replace("臺", "台")
+        if q_norm:
+            search_cols = ["追溯碼", "產品名稱", "生產者/農場", "產地", "產地縣市", "驗證機構", "政府認證標章"]
+            existing_cols = [c for c in search_cols if c in filtered_tap.columns]
+            combined_text = (
+                filtered_tap[existing_cols]
+                .fillna("")
+                .astype(str)
+                .agg(" ".join, axis=1)
+                .str.replace("臺", "台", regex=False)
+            )
+            filtered_tap = filtered_tap[combined_text.str.contains(q_norm, case=False, na=False, regex=False)]
 
-    ch1, ch2 = st.columns(2, gap="large")
-    with ch1:
-        with st.container(border=True):
-            st.markdown("#### 📊 主要產地縣市分布（Top 8）")
+        ch1, ch2 = st.columns(2, gap="large")
+        with ch1:
+            st.markdown("##### 📊 主要產地縣市分布（Top 8）")
             if not filtered_tap.empty:
-                c_counts = filtered_tap["產地縣市"].astype(str).value_counts().head(8)
-                st.bar_chart(c_counts, color="#15803D")
+                st.bar_chart(filtered_tap["產地縣市"].astype(str).value_counts().head(8), color="#15803D")
             else:
                 st.info("目前篩選條件無資料可繪圖。")
-    with ch2:
-        with st.container(border=True):
+        with ch2:
             ch_head, ch_mode = st.columns([1.3, 1])
-            ch_head.markdown("#### 🏛️ 認證與機構分布")
+            ch_head.markdown("##### 🏛️ 認證與機構分布")
             chart_dim = ch_mode.radio(
                 "統計維度",
                 ["認證標章", "驗證機構"],
@@ -1776,179 +2137,127 @@ with tab2:
             )
             if not filtered_tap.empty:
                 dim_col = "政府認證標章" if chart_dim == "認證標章" else chart_dim
-                dim_counts = filtered_tap[dim_col].astype(str).value_counts().head(8)
-                st.bar_chart(dim_counts, color="#005BAC")
+                st.bar_chart(filtered_tap[dim_col].astype(str).value_counts().head(8), color="#005BAC")
             else:
                 st.info("目前篩選條件無資料可繪圖。")
 
-    ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2.2, 1.4, 0.9, 1])
-    total_filtered = len(filtered_tap)
-    view_mode = ctrl2.radio(
-        "檢視模式",
-        ["卡片檢視", "表格檢視"],
-        horizontal=True,
-        key="tab2_view_mode",
-        label_visibility="collapsed",
-    )
-    page_size = ctrl3.selectbox(
-        "每頁筆數",
-        [10, 20, 50],
-        index=0,
-        format_func=lambda n: f"每頁 {n} 筆",
-        key="tab2_page_size",
-        label_visibility="collapsed",
-        disabled=(view_mode == "表格檢視"),
-    )
-    csv_bytes = filtered_tap.to_csv(index=False).encode("utf-8-sig")
-    ctrl4.download_button(
-        "⬇️ 匯出 CSV",
-        data=csv_bytes,
-        file_name="taiwan_cert_records.csv",
-        mime="text/csv",
-        width="stretch",
-        disabled=(total_filtered == 0),
-    )
+        ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2.2, 1.4, 0.9, 1])
+        total_filtered = len(filtered_tap)
+        view_mode = ctrl2.radio(
+            "檢視模式",
+            ["卡片檢視", "表格檢視"],
+            horizontal=True,
+            key="tab2_view_mode",
+            label_visibility="collapsed",
+        )
+        page_size = ctrl3.selectbox(
+            "每頁筆數",
+            [10, 20, 50],
+            index=0,
+            format_func=lambda n: f"每頁 {n} 筆",
+            key="tab2_page_size",
+            label_visibility="collapsed",
+            disabled=(view_mode == "表格檢視"),
+        )
+        csv_bytes = filtered_tap.to_csv(index=False).encode("utf-8-sig")
+        ctrl4.download_button(
+            "⬇️ 匯出 CSV",
+            data=csv_bytes,
+            file_name="taiwan_cert_records.csv",
+            mime="text/csv",
+            width="stretch",
+            disabled=(total_filtered == 0),
+        )
 
-    filter_sig = (q_norm, picked_cert, picked_county, picked_org, picked_src, page_size)
-    if st.session_state.get("tab2_filter_sig") != filter_sig:
-        st.session_state.tab2_filter_sig = filter_sig
-        st.session_state.tab2_page = 1
-    total_pages = max(1, math.ceil(total_filtered / page_size))
-    current_page = min(max(1, int(st.session_state.get("tab2_page", 1))), total_pages)
-    st.session_state.tab2_page = current_page
+        filter_sig = (q_norm, picked_cert, picked_county, picked_org, picked_src, page_size)
+        if st.session_state.get("tab2_filter_sig") != filter_sig:
+            st.session_state.tab2_filter_sig = filter_sig
+            st.session_state.tab2_page = 1
+        total_pages = max(1, math.ceil(total_filtered / page_size))
+        current_page = min(max(1, int(st.session_state.get("tab2_page", 1))), total_pages)
+        st.session_state.tab2_page = current_page
 
-    start_idx = (current_page - 1) * page_size
-    end_idx = min(start_idx + page_size, total_filtered)
-    if total_filtered == 0:
-        ctrl1.caption("共檢索到 **0 筆** 紀錄")
-        st.info("找不到符合條件的認證紀錄，建議放寬篩選條件或點擊「清除篩選」。")
-    elif view_mode == "表格檢視":
-        ctrl1.caption(f"共檢索到 **{total_filtered:,} 筆** 紀錄（表格顯示全部篩選結果，可點擊欄標題排序）")
-        display_cols = [
-            c for c in ["資料來源類型", "產品名稱", "政府認證標章", "追溯碼", "產地縣市", "產地", "生產者/農場", "驗證機構", "效期狀態"]
-            if c in filtered_tap.columns
-        ]
-        st.dataframe(filtered_tap[display_cols], width="stretch", hide_index=True)
-    else:
-        ctrl1.caption(f"共檢索到 **{total_filtered:,} 筆** 紀錄（顯示第 **{start_idx + 1}–{end_idx}** 筆，第 {current_page} / {total_pages} 頁）")
-        page_df = filtered_tap.iloc[start_idx:end_idx]
-
-        status_cls_map = {
-            "ok": "tap-status",
-            "info": "tap-status tap-status-info",
-            "warn": "tap-status tap-status-warn",
-            "exp": "tap-status tap-status-exp",
-            "demo": "tap-status tap-status-demo",
-        }
-        status_icon_map = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "exp": "⛔", "demo": "🧪"}
-
-        for _, row in page_df.iterrows():
-            src_type = str(row.get("資料來源類型", "示範範例"))
-            src_cls = "src-demo" if src_type == "示範範例" else "src-api"
-            st_level = str(row.get("效期等級", "info"))
-            st_cls = status_cls_map.get(st_level, "tap-status tap-status-info")
-            st_icon = status_icon_map.get(st_level, "ℹ️")
-            portal = get_portal_for_cert(row["政府認證標章"])
-            card_html = (
-                f"<div class='tap-card'>"
-                f"<div class='tap-card-main'>"
-                f"<div class='tap-card-title'>"
-                f"🥬 {html.escape(str(row['產品名稱']))} "
-                f"{cert_badge_html(row['政府認證標章'])}"
-                f"<span class='src-tag {src_cls}'>{html.escape(src_type)}</span>"
-                f"</div>"
-                f"<div class='tap-card-row'>"
-                f"🚜 <b>生產者 / 農場</b>：{html.escape(str(row['生產者/農場']))} ｜ "
-                f"📍 <b>產地</b>：{html.escape(str(row['產地']))}"
-                f"</div>"
-                f"<div class='tap-card-foot'>"
-                f"🔢 追溯碼：<code class='tap-code'>{html.escape(str(row['追溯碼']))}</code> ｜ "
-                f"🏛️ 驗證機構：{html.escape(str(row['驗證機構']))}"
-                f"<a class='tap-official-link' href='{html.escape(portal['url'], quote=True)}' target='_blank' rel='noopener noreferrer'>↗ 前往{html.escape(portal['short'])}</a>"
-                f"</div>"
-                f"</div>"
-                f"<div class='{st_cls}'>{st_icon} {html.escape(str(row['效期狀態']))}</div>"
-                f"</div>"
-            )
-            st.markdown(card_html, unsafe_allow_html=True)
-
-        if total_pages > 1:
-            p1, p2, p3 = st.columns([1, 2, 1])
-            if p1.button("⬅️ 上一頁", key="tab2_prev", disabled=(current_page <= 1), width="stretch"):
-                st.session_state.tab2_page = current_page - 1
-                st.rerun()
-            p2.markdown(
-                f"<div style='text-align:center; padding-top:8px; font-weight:700; color:#475569;'>"
-                f"第 {current_page} / {total_pages} 頁</div>",
-                unsafe_allow_html=True,
-            )
-            if p3.button("下一頁 ➡️", key="tab2_next", disabled=(current_page >= total_pages), width="stretch"):
-                st.session_state.tab2_page = current_page + 1
-                st.rerun()
-
-    st.markdown("")
-    with st.expander(f"🛒 門市實報包裝溯源紀錄（共 {len(reps_tab2)} 筆｜含產地 {real_origin_cnt}・含追溯碼 {real_trace_cnt}）", expanded=False):
-        if reps_tab2.empty:
-            st.info("目前尚無門市實報紀錄，請先到 Tab 1「全台全聯互動地圖」選擇門市並回報。")
+        start_idx = (current_page - 1) * page_size
+        end_idx = min(start_idx + page_size, total_filtered)
+        if total_filtered == 0:
+            ctrl1.caption("共檢索到 **0 筆** 紀錄")
+            st.info("找不到符合條件的認證紀錄，建議放寬篩選條件或點擊「清除篩選」。")
+        elif view_mode == "表格檢視":
+            ctrl1.caption(f"共檢索到 **{total_filtered:,} 筆** 紀錄（表格顯示全部篩選結果，可點擊欄標題排序）")
+            display_cols = [
+                c for c in ["資料來源類型", "產品名稱", "政府認證標章", "追溯碼", "產地縣市", "產地", "生產者/農場", "驗證機構", "效期狀態"]
+                if c in filtered_tap.columns
+            ]
+            st.dataframe(filtered_tap[display_cols], width="stretch", hide_index=True)
         else:
-            st.caption("資料來自 Tab 1 的回報表單（永久保存於 retail_reports.csv）。想新增真實包裝追溯碼，直接到 Tab 1 填寫即可。")
+            ctrl1.caption(f"共檢索到 **{total_filtered:,} 筆** 紀錄（顯示第 **{start_idx + 1}–{end_idx}** 筆，第 {current_page} / {total_pages} 頁）")
+            page_df = filtered_tap.iloc[start_idx:end_idx]
+
+            status_cls_map = {
+                "ok": "tap-status",
+                "info": "tap-status tap-status-info",
+                "warn": "tap-status tap-status-warn",
+                "exp": "tap-status tap-status-exp",
+                "demo": "tap-status tap-status-demo",
+            }
+            status_icon_map = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "exp": "⛔", "demo": "🧪"}
+
+            for _, row in page_df.iterrows():
+                src_type = str(row.get("資料來源類型", "示範範例"))
+                src_cls = "src-demo" if src_type == "示範範例" else "src-api"
+                st_level = str(row.get("效期等級", "info"))
+                st_cls = status_cls_map.get(st_level, "tap-status tap-status-info")
+                st_icon = status_icon_map.get(st_level, "ℹ️")
+                portal = get_portal_for_cert(row["政府認證標章"])
+                card_html = (
+                    f"<div class='tap-card'>"
+                    f"<div class='tap-card-main'>"
+                    f"<div class='tap-card-title'>"
+                    f"🥬 {html.escape(str(row['產品名稱']))} "
+                    f"{cert_badge_html(row['政府認證標章'])}"
+                    f"<span class='src-tag {src_cls}'>{html.escape(src_type)}</span>"
+                    f"</div>"
+                    f"<div class='tap-card-row'>"
+                    f"🚜 <b>生產者 / 農場</b>：{html.escape(str(row['生產者/農場']))} ｜ "
+                    f"📍 <b>產地</b>：{html.escape(str(row['產地']))}"
+                    f"</div>"
+                    f"<div class='tap-card-foot'>"
+                    f"🔢 追溯碼：<code class='tap-code'>{html.escape(str(row['追溯碼']))}</code> ｜ "
+                    f"🏛️ 驗證機構：{html.escape(str(row['驗證機構']))}"
+                    f"<a class='tap-official-link' href='{html.escape(portal['url'], quote=True)}' target='_blank' rel='noopener noreferrer'>↗ 前往{html.escape(portal['short'])}</a>"
+                    f"</div>"
+                    f"</div>"
+                    f"<div class='{st_cls}'>{st_icon} {html.escape(str(row['效期狀態']))}</div>"
+                    f"</div>"
+                )
+                st.markdown(card_html, unsafe_allow_html=True)
+
+            if total_pages > 1:
+                p1, p2, p3 = st.columns([1, 2, 1])
+                if p1.button("⬅️ 上一頁", key="tab2_prev", disabled=(current_page <= 1), width="stretch"):
+                    st.session_state.tab2_page = current_page - 1
+                    st.rerun()
+                p2.markdown(
+                    f"<div style='text-align:center; padding-top:8px; font-weight:700; color:#475569;'>"
+                    f"第 {current_page} / {total_pages} 頁</div>",
+                    unsafe_allow_html=True,
+                )
+                if p3.button("下一頁 ➡️", key="tab2_next", disabled=(current_page >= total_pages), width="stretch"):
+                    st.session_state.tab2_page = current_page + 1
+                    st.rerun()
+
+        st.markdown("##### 🛒 門市實報包裝溯源紀錄")
+        if reps_shared.empty:
+            st.info("目前尚無門市實報紀錄，請先在上方選店並透過回報表單建檔。")
+        else:
             show_rep_cols = [
                 c for c in ["門市名稱", "蔬菜名稱", "標示認證", "產地縣市", "包裝追溯碼", "全聯售價(元/包或顆)", "回報備註", "更新時間"]
-                if c in reps_tab2.columns
+                if c in reps_shared.columns
             ]
-            st.dataframe(reps_tab2[show_rep_cols], width="stretch", hide_index=True)
-# ---------- TAB 3: AI 買菜與食安顧問 ----------
-with tab3:
-    st.markdown("### 🤖 AI 買菜與食安小顧問")
-    reps = st.session_state.retail_reports
-    if not reps.empty:
-        pick_idx = st.selectbox(
-            "選擇一筆門市實報紀錄進行智慧價格與食安分析：",
-            options=reps.index.tolist(),
-            format_func=lambda i: f"🛒 {reps.loc[i, '門市名稱']} — {reps.loc[i, '蔬菜名稱']}（NT$ {reps.loc[i, '全聯售價(元/包或顆)']}）"
-        )
-        r = reps.loc[pick_idx]
-        px_kg = round(r["全聯售價(元/包或顆)"] / max(float(r["約略重量(公斤)"]), 0.05), 1)
-        m_ws = wholesale_df[wholesale_df["作物名稱"].str.contains(str(r["對應批發關鍵字"]), na=False)]
-        ws_avg = round(float(m_ws["平均價"].mean()), 1) if not m_ws.empty else 30.0
-        ratio = round(px_kg / max(ws_avg, 1), 1)
+            st.dataframe(reps_shared[show_rep_cols], width="stretch", hide_index=True)
 
-        k1, k2, k3 = st.columns(3)
-        k1.metric("全聯換算單價", f"NT$ {px_kg} / kg", delta=f"架上實價 NT$ {r['全聯售價(元/包或顆)']}")
-        k2.metric("今日批發均價", f"NT$ {ws_avg} / kg", delta="農業部交易行情")
-        k3.metric("零售／批發價差倍數", f"{ratio} x", delta=str(r["標示認證"]))
-        st.markdown("")
-
-        if st.button("✨ 產生 AI 買菜與食安分析報告", type="primary"):
-            prompt = (
-                f"你是台灣生鮮買菜與食安顧問，用繁體中文 150 字內分點回答：\n"
-                f"門市：{r['門市名稱']}，商品：{r['蔬菜名稱']}，售價 {r['全聯售價(元/包或顆)']} 元（換算 {px_kg} 元/公斤），"
-                f"今日批發均價 {ws_avg} 元/公斤，認證：{r['標示認證']}（{r['回報備註']}）。"
-                f"請給：1. 價格合理性評語 2. 認證解讀 3. 一道 10 分鐘快手料理。"
-            )
-            if gemini_key:
-                try:
-                    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
-                    res = requests.post(api_url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=15)
-                    res.raise_for_status()
-                    ai_text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    safe_ai_text = html.escape(ai_text).replace(chr(10), "<br>")
-                    st.markdown(f"<div class='ai-box'><b>✨ Gemini AI 即時分析報告</b><br><br>{safe_ai_text}</div>", unsafe_allow_html=True)
-                except Exception as e:
-                    st.error(f"Gemini API 呼叫失敗：{e}")
-            else:
-                comment = "CP 值極高，接近產地價或有門市優惠，建議優先入手！" if ratio <= 2.5 else "屬於超市冷鏈小包裝的合理零售區間，若想省預算可鎖定傍晚惜食貼紙。"
-                st.markdown(f"""
-                <div class="ai-box">
-                    <b>🤖 系統智慧分析報告</b>（於左側欄填入 Gemini Key 可升級生成式 AI）<br><br>
-                    <b>1. 價格合理性評語</b>：{html.escape(str(r['蔬菜名稱']))}在全聯換算約 <b>NT$ {px_kg}/公斤</b>，約為批發均價的 <b>{ratio} 倍</b>。{comment}<br>
-                    <b>2. 政府認證解讀</b>：標示 {cert_badge_html(r['標示認證'])}（{html.escape(str(r['回報備註']))}），代表生產端通過第三方驗證查核，農藥殘留風險較低。<br>
-                    <b>3. 10 分鐘快手料理</b>：大火爆香蒜片後放入「{html.escape(str(r['蔬菜名稱']))}」快炒 90 秒加少許鹽起鍋，最能鎖住清脆口感。
-                </div>
-                """, unsafe_allow_html=True)
-
-# ---------- TAB 4: 天氣與漲價預測雷達 ----------
-with tab4:
+# ---------- TAB 2: 天氣與漲價預測雷達（原 Tab 4） ----------
+with tab2:
     st.markdown("### ⛈️ 產地天氣預報 × 近幾年相似風雨漲價預測")
     with st.container(border=True):
         tc1, tc2 = st.columns([1.4, 1])
