@@ -55,10 +55,9 @@ span[data-testid="stIconMaterial"], .material-symbols-rounded {
     color: #1E293B;
 }
 header[data-testid="stHeader"] {
-    background: rgba(237, 245, 240, 0.72) !important;
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    border-bottom: 1px solid rgba(220, 232, 223, 0.7);
+    background: transparent !important;
+    border-bottom: none !important;
+    box-shadow: none !important;
 }
 .block-container {
     padding-top: 1.2rem !important;
